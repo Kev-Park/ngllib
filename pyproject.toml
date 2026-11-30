@@ -30,6 +30,8 @@ dependencies = [
     "certifi>=2026.10.19",
     "gymnasium>=1.0",
     "psutil",
+    # ngllib.proofread's chunkedgraph client (already pulled in by cloud-volume).
+    "requests",
     # Simulator backend (ngllib.simulator): offscreen GL + FlyWire data access.
     # Main dependencies, not an extra -- the imports stay lazy, so a Chrome-only
     # install pays nothing at import time.

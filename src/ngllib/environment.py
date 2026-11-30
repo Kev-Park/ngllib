@@ -240,24 +240,28 @@ class Environment(gym.Env):
         return obs, {"task_info": task_info, "json_state": copy.deepcopy(st), "step": 0,
                      "task_metadata": self.task_metadata}
 
+    def _apply_action(self, action) -> None:
+        """Deliver one action to the renderer (before the observation)."""
+        action_type = int(action["action_type"])
+        if action_type in S.CLICK_KINDS:
+            x, y = (float(v) for v in action["mouse_xy"])
+            mods = S.modifiers_to_str(action["modifiers"])
+            if self.verbose:
+                logger.info("%s at (%.1f, %.1f) modifiers=%r",
+                            S.CLICK_KINDS[action_type], x, y, mods)
+            self._renderer.click(S.CLICK_KINDS[action_type], x, y, mods)
+        elif action_type == 3:
+            new_state = S.apply_state_edit(self._state, action, self.orientation)
+            if self.verbose:
+                logger.info("state edit -> pos=%s", new_state["position"])
+            self._renderer.set_state(new_state)
+        else:
+            raise ValueError(f"action_type must be 0, 1, 2, or 3; got {action_type}")
+
     def step(self, action):
         t_step = time.monotonic()
-        action_type = int(action["action_type"])
         try:
-            if action_type in S.CLICK_KINDS:
-                x, y = (float(v) for v in action["mouse_xy"])
-                mods = S.modifiers_to_str(action["modifiers"])
-                if self.verbose:
-                    logger.info("%s at (%.1f, %.1f) modifiers=%r",
-                                S.CLICK_KINDS[action_type], x, y, mods)
-                self._renderer.click(S.CLICK_KINDS[action_type], x, y, mods)
-            elif action_type == 3:
-                new_state = S.apply_state_edit(self._state, action, self.orientation)
-                if self.verbose:
-                    logger.info("state edit -> pos=%s", new_state["position"])
-                self._renderer.set_state(new_state)
-            else:
-                raise ValueError(f"action_type must be 0, 1, 2, or 3; got {action_type}")
+            self._apply_action(action)
             st, image = self._renderer.observe()
         except RendererError:
             # The renderer has already done its own recovery bookkeeping; the

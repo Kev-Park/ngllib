@@ -65,6 +65,7 @@ from .em import (
     worker_em_plane,
     worker_ids,
     worker_mesh,
+    worker_mesh_union,
     worker_pane_parts,
     worker_tile,
     worker_warm,
@@ -108,6 +109,19 @@ PANE_MODES = ("atomic", "progressive", "concurrent", "random", "fresh",
               "meshblock")
 
 
+def resolve_id_payload(payload, resolve) -> np.ndarray | None:
+    """A packed supervoxel tile (see em.pack_ids) mapped through `resolve`,
+    one lookup per distinct supervoxel."""
+    if payload is None:
+        return None
+    if payload[0] == "pal":
+        _, uniq, idx = payload
+    else:
+        uniq, idx = np.unique(payload[1], return_inverse=True)
+        idx = idx.reshape(payload[1].shape)
+    return np.asarray(resolve(uniq), dtype=np.uint64)[idx]
+
+
 class SimulatorRenderer:
     """Browser-free backend for `ngllib.Environment`.
 
@@ -131,6 +145,12 @@ class SimulatorRenderer:
     (2026-08-28); the in-RAM chunk LRU covers repeats. Pass a LOCAL-disk dir
     only. `mesh_budget_bytes` sizes the GPU mesh slot pool (None = the
     `NGL_NATIVE_VAO_LRU_MB` node knob, else 2 GB; see `MeshRenderer`).
+
+    `edits` (an `ngllib.proofread` LocalEdits / RemoteEdits) turns on live
+    segmentation: the dataset's segmentation must then be a graphene source,
+    whose tiles hold SUPERVOXEL ids, and every tile is mapped through
+    `edits.resolve` -- so an edit re-tints both panes from data already in hand.
+    Default None keeps the training path unchanged.
     """
 
     # The simulator's warm work is a background prefetch; nothing is gained by
@@ -170,6 +190,7 @@ class SimulatorRenderer:
         cave_secret: str | None = None,
         click_grid: tuple[int, int] | None = None,
         click_bounds: tuple[float, float, float, float] = (0, 23, 1800, 876),
+        edits: Any = None,
     ):
         if pane_mode not in PANE_MODES:
             raise ValueError(f"`pane_mode` must be one of {PANE_MODES}; got {pane_mode!r}")
@@ -201,6 +222,8 @@ class SimulatorRenderer:
                 f"SimulatorRenderer: dataset {self.dataset} is not the one the parity "
                 f"constants were fitted on ({CALIBRATED_DATASET}); it will render, but "
                 "no parity claim holds.", stacklevel=2)
+        self.edits = edits
+        self._mesh_missing: set[str] = set()
         self.source = Source(self.dataset, cache_dir)
         self._voxel_nm = self.source.voxel_nm
         self._canonical_nm = self.source.canonical_nm
@@ -343,7 +366,7 @@ class SimulatorRenderer:
             return
         try:
             rid = self._first_segment(state)
-            mesh_fut = (None if rid is None or self._renderer.has_mesh(rid)
+            mesh_fut = (None if rid is None or self._renderer.has_mesh(rid) or self._is_local(rid)
                         else self._mesh_pool().submit(worker_mesh, self.source, rid))
             tiles = self._submit_tile_group(state["position"], state["crossSectionScale"])
         except Exception as e:
@@ -388,7 +411,7 @@ class SimulatorRenderer:
             self._adopt_delay = int(np.random.default_rng(seed).integers(0, 5))
 
         rid = self._first_segment(st)
-        if rid is not None and not self._renderer.has_mesh(rid):
+        if rid is not None and not self._renderer.has_mesh(rid) and not self._is_local(rid):
             v = vn = f = None
             if pf is not None and pf.get("mesh_fut") is not None:
                 try:
@@ -470,6 +493,43 @@ class SimulatorRenderer:
         if vis:
             return vis[0]
         return str(state["segments"][0]).lstrip("!") if state["segments"] else None
+
+    def _is_local(self, rid) -> bool:
+        return self.edits is not None and self.edits.is_local(int(rid))
+
+    def _set_labels(self, tiles: dict[str, Any], payload) -> None:
+        """Store a fetched id tile. In live mode map supervoxels to segments
+        (only the palette: a few thousand lookups, cached by the edits) and drop
+        every memo derived from the old mapping."""
+        if self.edits is None:
+            tiles["ids"] = unpack_ids(payload)
+            return
+        tiles["sv_payload"] = payload
+        tiles["seg_version"] = self.edits.version
+        tiles["ids"] = resolve_id_payload(payload, self.edits.resolve)
+        for k in ("left_canvas", "left_vis", "plane_key", "plane_rgb", "spec_done"):
+            tiles.pop(k, None)
+
+    def pick(self, x_css: float, y_css: float):
+        """The `ngllib.proofread.Pick` under a 2D-pane click: supervoxel, its
+        current segment, and the point in nm -- what an edit tool consumes.
+        None for background, the 3D pane (a mesh surface does not name a
+        supervoxel reliably), or without live segmentation."""
+        from ..proofread.session import Pick
+
+        if self.edits is None or x_css >= CSS_PANE or y_css < PANEL_TOP_CLICK:
+            return None
+        st = self._state
+        xs = float(st["crossSectionScale"])
+        world = np.asarray([st["position"][0] + (x_css - PANEL_CX_CLICK) * xs,
+                            st["position"][1] + (y_css - PANEL_CY_CLICK) * xs,
+                            st["position"][2]], dtype=np.float64)
+        pos_nm = world * self._voxel_nm
+        sv = self._pick_em_tiles().segment_at(pos_nm, xs * self._canonical_nm)
+        if sv is None:
+            return None
+        root = int(self.edits.resolve([sv])[0])
+        return Pick(int(sv), root, tuple(float(v) for v in pos_nm)) if root else None
 
     # ------------------------------------------------------------------ pools
 
@@ -602,8 +662,11 @@ class SimulatorRenderer:
         # pane (900 px wide), not the downscaled capture -- so the pick mip is
         # canonical*xs nm/px, also used by the CSS-resolution displayed labels.
         res_nm = xs * self._canonical_nm
-        return self._pick_em_tiles().segment_at(
+        hit = self._pick_em_tiles().segment_at(
             np.asarray(world, dtype=np.float64) * self._voxel_nm, res_nm)
+        if hit is None or self.edits is None:
+            return hit
+        return int(self.edits.resolve([hit])[0]) or None
 
     def _segment_under_3d(self, x_css: float, y_css: float):
         """Segment id under a 3D-pane pixel: the front-most SELECTED mesh at
@@ -778,11 +841,11 @@ class SimulatorRenderer:
                 if name == "parts":
                     em_gray, ids_packed, tiles["plane"] = fut.result(timeout=timeout_s)
                     tiles["em"] = em_gray
-                    tiles["ids"] = unpack_ids(ids_packed)
+                    self._set_labels(tiles, ids_packed)
                 elif name == "emplane":
                     tiles["em"], tiles["plane"] = fut.result(timeout=timeout_s)
                 elif name == "ids":
-                    tiles["ids"] = unpack_ids(fut.result(timeout=timeout_s))
+                    self._set_labels(tiles, fut.result(timeout=timeout_s))
                 else:
                     tiles[name] = fut.result(timeout=timeout_s)
             except FuturesTimeout:
@@ -916,9 +979,22 @@ class SimulatorRenderer:
             # flight (or done) for this segment at the level we want.
             spec = (self._spec_futs.pop(rid, None)
                     if lod == self.MESH_COARSE_LOD else None)
+            parts = None
+            if spec is None and self._is_local(rid):
+                parts = self.edits.mesh_parts(int(rid))
+                if parts is None:
+                    if rid not in self._mesh_missing:
+                        logger.warning("segment %s is part of a root (split piece); "
+                                       "no whole-root mesh to draw", rid)
+                        self._mesh_missing.add(rid)
+                    continue
             try:
-                fut = spec if spec is not None else self._mesh_pool().submit(
-                    worker_mesh, self.source, rid, lod)
+                if spec is not None:
+                    fut = spec
+                elif parts is not None:
+                    fut = self._mesh_pool().submit(worker_mesh_union, self.source, parts, lod)
+                else:
+                    fut = self._mesh_pool().submit(worker_mesh, self.source, rid, lod)
                 self._mesh_futs[rid] = (lod, fut)
                 self._mesh_due[rid] = self._steps + self._mesh_lag
                 self._mesh_t0[rid] = (time.monotonic(), self._steps)
@@ -1019,6 +1095,9 @@ class SimulatorRenderer:
 
     def _render(self, block_tiles: bool) -> np.ndarray:
         tiles = self._fetch_tiles(block=block_tiles)
+        if (self.edits is not None and tiles.get("sv_payload") is not None
+                and tiles.get("seg_version") != self.edits.version):
+            self._set_labels(tiles, tiles["sv_payload"])
         self._prefetch_slice_candidates(tiles)
         panes = []
         if self.layout.left_pane:
@@ -1051,7 +1130,7 @@ class SimulatorRenderer:
                 continue
             rid = str(int(uniq[i]))
             if (rid in self._spec_futs or rid in self._mesh_futs
-                    or self._renderer.has_mesh(rid)):
+                    or self._renderer.has_mesh(rid) or self._is_local(rid)):
                 continue
             try:
                 self._spec_futs[rid] = self._mesh_pool().submit(

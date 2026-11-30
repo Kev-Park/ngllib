@@ -226,6 +226,9 @@ class DatasetSpec:
     em_url: str
     seg_url: str
     voxel_nm: tuple[float, float, float]
+    # Where meshes come from when not `seg_url` -- e.g. a static precomputed
+    # export of the same roots, much faster than graphene's dynamic meshes.
+    mesh_url: str | None = None
 
     @classmethod
     def from_state(cls, viewer_state: dict[str, Any], *, image_layer=None,

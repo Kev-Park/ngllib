@@ -422,6 +422,21 @@ def worker_mesh(source: Source, root_id: str, lod: int = 0):
     if store is None:
         store = _WORKER_MESHES[source] = MeshStore(source)
     v, f = store.get(root_id, lod)
+    store.drop(root_id, lod)  # worker-side RAM cache would only grow
+    return (v, *_normals_and_faces(v, f))
+
+
+def worker_mesh_union(source: Source, root_ids, lod: int = 0):
+    """One mesh for a segment made of several whole roots (a local merge):
+    their meshes concatenated, as in worker_mesh."""
+    parts = [worker_mesh(source, str(r), lod) for r in root_ids]
+    offsets = np.cumsum([0] + [len(p[0]) for p in parts[:-1]])
+    return (np.concatenate([p[0] for p in parts]),
+            np.concatenate([p[1] for p in parts]),
+            np.concatenate([p[2] + o for p, o in zip(parts, offsets)]).astype("i4"))
+
+
+def _normals_and_faces(v, f):
     e1 = v[f[:, 1]] - v[f[:, 0]]
     e2 = v[f[:, 2]] - v[f[:, 0]]
     fn = np.cross(e1, e2)
@@ -435,8 +450,7 @@ def worker_mesh(source: Source, root_id: str, lod: int = 0):
     for axis in range(3):
         vn[:, axis] = np.bincount(idx, weights=w[:, axis], minlength=len(v))
     vn /= (np.linalg.norm(vn, axis=1, keepdims=True) + 1e-9)
-    store.drop(root_id, lod)  # worker-side RAM cache would only grow
-    return v, vn.astype("f4"), f
+    return vn.astype("f4"), f
 
 
 class MeshStore:
@@ -461,7 +475,7 @@ class MeshStore:
         from cloudvolume import CloudVolume
 
         self.source = source
-        self._vol = CloudVolume(source.dataset.seg_url, use_https=True,
+        self._vol = CloudVolume(source.dataset.mesh_url or source.dataset.seg_url, use_https=True,
                                 cache=source.cache_dir or False, progress=False)
         self._meshes: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = (
             OrderedDict())
