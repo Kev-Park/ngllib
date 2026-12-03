@@ -76,6 +76,15 @@ class ProofreadingSession:
         self.mode: str | None = None
         self.source: Pick | None = None
         self.multicut = _Multicut()
+        self.path_points: list[Pick] = []
+        self.path = None                # (n, 3) nm once found
+
+    def _hint(self, pick: Pick) -> None:
+        """Tell the backend where an edit is starting, so it can fetch the
+        graph detail there while the user picks the second point."""
+        prefetch = getattr(self.backend, "prefetch_point", None)
+        if prefetch is not None:
+            prefetch(pick.sv)
 
     # ------------------------------------------------------------------ two-point tools
 
@@ -98,6 +107,7 @@ class ProofreadingSession:
             return state, "The selected point is not associated with any segment", None
         if self.source is None:
             self.source = pick
+            self._hint(pick)
             return state, f"Selected {pick.sv} as source for {word}. Pick a sink.", None
         source, self.source = self.source, None
         try:
@@ -123,6 +133,7 @@ class ProofreadingSession:
         if any(p.sv == pick.sv for p in mc.groups[0] + mc.groups[1]):
             return f"Supervoxel {pick.sv} has already been selected"
         mc.groups[mc.active].append(pick)
+        self._hint(pick)
         return f"set graph {'red' if mc.active == 0 else 'blue'} split point"
 
     def switch_group(self) -> str:
@@ -143,6 +154,35 @@ class ProofreadingSession:
             return state, f"Split failed: {e}", None
         self.multicut = _Multicut()
         return apply_edit(state, result), "Split done.", result
+
+    # ------------------------------------------------------------------ find path
+
+    def add_path_point(self, pick: Pick | None, state: dict[str, Any]) -> str:
+        """Source, then target (Ctrl+click with Find Path armed); a third
+        point starts a new pair."""
+        if pick is None or not pick.root:
+            return "The selected point is not associated with any segment"
+        if pick.root not in _visible(state):
+            return "The selected supervoxel is of an unselected segment"
+        if len(self.path_points) >= 2:
+            self.path_points, self.path = [], None
+        if self.path_points and self.path_points[0].root != pick.root:
+            return "Source and target must be on the same segment"
+        self.path_points.append(pick)
+        return "Path source set." if len(self.path_points) == 1 else "Path target set."
+
+    def find_path(self) -> str:
+        if len(self.path_points) != 2:
+            return "Select a source and target to find a (very rough) path between the two."
+        try:
+            self.path = self.backend.find_path(*(p.point for p in self.path_points))
+        except EditError as e:
+            return f"Find path failed: {e}"
+        return f"Path found ({len(self.path)} points)."
+
+    def clear_path(self) -> str:
+        self.path_points, self.path = [], None
+        return "Path cleared."
 
     # ------------------------------------------------------------------ history
 
@@ -169,4 +209,6 @@ class ProofreadingSession:
             "source": None if self.source is None else {"sv": self.source.sv, "root": self.source.root},
             "multicut": {"red": pts(self.multicut.groups[0]), "blue": pts(self.multicut.groups[1]),
                          "active": "red" if self.multicut.active == 0 else "blue"},
+            "path": {"points": pts(self.path_points),
+                     "nm": None if self.path is None else self.path.tolist()},
         }

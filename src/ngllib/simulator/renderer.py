@@ -65,8 +65,9 @@ from .em import (
     worker_em_plane,
     worker_ids,
     worker_mesh,
-    worker_mesh_union,
+    worker_mesh_parts,
     worker_pane_parts,
+    worker_region_svs,
     worker_tile,
     worker_warm,
 )
@@ -223,7 +224,9 @@ class SimulatorRenderer:
                 f"constants were fitted on ({CALIBRATED_DATASET}); it will render, but "
                 "no parity claim holds.", stacklevel=2)
         self.edits = edits
+        self.shatter = False      # FlyWire Ctrl+S: colour visible segments by supervoxel
         self._mesh_missing: set[str] = set()
+        self._region_fut = None
         self.source = Source(self.dataset, cache_dir)
         self._voxel_nm = self.source.voxel_nm
         self._canonical_nm = self.source.canonical_nm
@@ -506,19 +509,51 @@ class SimulatorRenderer:
             return
         tiles["sv_payload"] = payload
         tiles["seg_version"] = self.edits.version
+        tiles["sv_ids"] = unpack_ids(payload)
         tiles["ids"] = resolve_id_payload(payload, self.edits.resolve)
         for k in ("left_canvas", "left_vis", "plane_key", "plane_rgb", "spec_done"):
             tiles.pop(k, None)
 
+    def _tint_inputs(self, tiles: dict[str, Any], vis: tuple[str, ...]):
+        """(id map, visible set) to tint with. Shatter swaps each visible
+        segment's pixels for their supervoxel ids, so every supervoxel gets
+        its own colour."""
+        ids = tiles.get("ids")
+        sv = tiles.get("sv_ids")
+        if not self.shatter or ids is None or sv is None or not vis:
+            return ids, vis
+        mask = np.isin(ids, np.asarray([int(v) for v in vis], dtype=np.uint64))
+        shattered = np.where(mask, sv, 0).astype(np.uint64)
+        return shattered, tuple(str(int(s)) for s in np.unique(shattered[shattered != 0]))
+
     def pick(self, x_css: float, y_css: float):
-        """The `ngllib.proofread.Pick` under a 2D-pane click: supervoxel, its
-        current segment, and the point in nm -- what an edit tool consumes.
-        None for background, the 3D pane (a mesh surface does not name a
-        supervoxel reliably), or without live segmentation."""
+        """The `ngllib.proofread.Pick` under a click: supervoxel, its current
+        segment, and the point in nm -- what an edit tool consumes. None for
+        background or without live segmentation.
+
+        3D: the front-most visible mesh under the cursor names the segment;
+        the surface point sits on a boundary between supervoxels, so the
+        supervoxel is the nearest one of THAT segment in a small box of
+        finest-mip voxels around it."""
         from ..proofread.session import Pick
 
-        if self.edits is None or x_css >= CSS_PANE or y_css < PANEL_TOP_CLICK:
+        if self.edits is None or y_css < PANEL_TOP_CLICK:
             return None
+        if x_css >= CSS_PANE:
+            rid = self._segment_under_3d(x_css, y_css)
+            hit = self._pick_3d_world(x_css, y_css) if rid is not None else None
+            if hit is None:
+                return None
+            pos_nm = np.asarray(hit, dtype=np.float64) * self._voxel_nm
+            ids, centres = self._pick_em_tiles().segment_patch(pos_nm)
+            if ids is None or not ids.any():
+                return None
+            segs = self.edits.resolve(ids)
+            mine = np.nonzero(segs == np.uint64(int(rid)))[0]
+            if not mine.size:
+                return None
+            k = mine[np.argmin(np.linalg.norm(centres[mine] - pos_nm, axis=1))]
+            return Pick(int(ids[k]), int(rid), tuple(float(v) for v in pos_nm))
         st = self._state
         xs = float(st["crossSectionScale"])
         world = np.asarray([st["position"][0] + (x_css - PANEL_CX_CLICK) * xs,
@@ -878,6 +913,12 @@ class SimulatorRenderer:
             self._warm_fut = self._tile_pool().submit(
                 worker_warm, self.source, list(st["position"]),
                 float(st["crossSectionScale"]), self._warm_factor)
+            # Live segmentation: map the supervoxels around the view before a
+            # pan brings them in (the first mapping of a view costs ~0.4 s).
+            if self.edits is not None and self._region_fut is None:
+                self._region_fut = self._tile_pool().submit(
+                    worker_region_svs, self.source, list(st["position"]),
+                    float(st["crossSectionScale"]), self._warm_factor)
         except Exception as e:  # noqa: BLE001
             logger.warning("warm submit failed (%s)", e)
 
@@ -982,17 +1023,20 @@ class SimulatorRenderer:
             parts = None
             if spec is None and self._is_local(rid):
                 parts = self.edits.mesh_parts(int(rid))
-                if parts is None:
+                if not parts["roots"] and not parts["l2"]:
                     if rid not in self._mesh_missing:
-                        logger.warning("segment %s is part of a root (split piece); "
-                                       "no whole-root mesh to draw", rid)
+                        logger.warning("segment %s has no mesh parts", rid)
                         self._mesh_missing.add(rid)
                     continue
+                # Fragments have one resolution, so a piece is fetched once, final.
+                if parts["l2"]:
+                    lod = 0
             try:
                 if spec is not None:
                     fut = spec
                 elif parts is not None:
-                    fut = self._mesh_pool().submit(worker_mesh_union, self.source, parts, lod)
+                    fut = self._mesh_pool().submit(worker_mesh_parts, self.source,
+                                                   parts["roots"], parts["l2"], lod)
                 else:
                     fut = self._mesh_pool().submit(worker_mesh, self.source, rid, lod)
                 self._mesh_futs[rid] = (lod, fut)
@@ -1057,10 +1101,11 @@ class SimulatorRenderer:
         """
         vis = S.visible_segments(self._state["segments"])
         cached = tiles.get("left_canvas")
-        if cached is not None and tiles.get("left_vis") == vis:
+        if cached is not None and tiles.get("left_vis") == (vis, self.shatter):
             return cached
-        canvas = compose_left_parts(tiles.get("em"), tiles.get("ids"), vis)
-        tiles["left_canvas"], tiles["left_vis"] = canvas, vis
+        ids, tint_vis = self._tint_inputs(tiles, vis)
+        canvas = compose_left_parts(tiles.get("em"), ids, tint_vis)
+        tiles["left_canvas"], tiles["left_vis"] = canvas, (vis, self.shatter)
         return canvas
 
     def _render_right(self, tiles: dict[str, Any]) -> np.ndarray:
@@ -1074,9 +1119,10 @@ class SimulatorRenderer:
         pos_nm = np.asarray(st["position"], dtype=np.float64) * self._voxel_nm
         plane = tiles["plane"]
         if plane is not None and tiles.get("ids") is not None:
-            key = ("plane_rgb", ids)
+            key = ("plane_rgb", ids, self.shatter)
             if tiles.get("plane_key") != key:
-                tiles["plane_rgb"] = tint_plane(plane, tiles["ids"], ids)
+                tint_ids, tint_vis = self._tint_inputs(tiles, ids)
+                tiles["plane_rgb"] = tint_plane(plane, tint_ids, tint_vis)
                 tiles["plane_key"] = key
             plane = tiles["plane_rgb"]
         pane = self._renderer.render(
@@ -1098,6 +1144,14 @@ class SimulatorRenderer:
         if (self.edits is not None and tiles.get("sv_payload") is not None
                 and tiles.get("seg_version") != self.edits.version):
             self._set_labels(tiles, tiles["sv_payload"])
+        if self._region_fut is not None and self._region_fut.done():
+            fut, self._region_fut = self._region_fut, None
+            try:
+                svs = fut.result()
+                if svs is not None:
+                    self.edits.prefetch_supervoxels(svs)
+            except Exception as e:  # noqa: BLE001 - prefetch only
+                logger.warning("region supervoxel prefetch failed (%s)", e)
         self._prefetch_slice_candidates(tiles)
         panes = []
         if self.layout.left_pane:

@@ -4,14 +4,16 @@ Actions 0-3 keep their meaning, except that a left click (0) picks while merge
 or cut mode is on -- exactly as in FlyWire, where `m`/`c` turn plain clicks
 into edit picks. The added action types are the tools' keys and buttons:
 
-    4 merge mode (m)    5 cut mode (c)     6 split point (Ctrl+click, tool armed)
-    7 switch group (g)  8 perform multicut 9 abort multicut
-    10 undo             11 redo
+    4 merge mode (m)     5 cut mode (c)      6 split point (Ctrl+click, tool armed)
+    7 switch group (g)   8 perform multicut  9 abort multicut
+    10 undo              11 redo             12 path point (Ctrl+click, Find Path armed)
+    13 find path         14 clear path       15 shatter (Ctrl+S)
 
-`info["proofread"]` carries the tool state and `info["proofread_event"]` the
-verb, status message and edit result of the step, so a recording holds every
-edit. The base action space is a prefix of this one, so the base env's
-checkpoints do not load here and this env never changes the base one.
+Picks work in both panes. `info["proofread"]` carries the tool state (including
+a found path) and `info["proofread_event"]` the verb, status message and edit
+result of the step, so a recording holds every edit. Time control is a reset
+option, `options={"timestamp": unix_seconds}` (None = latest). The base env's
+checkpoints do not load here, and this env never changes the base one.
 """
 
 from __future__ import annotations
@@ -20,11 +22,13 @@ import dataclasses
 
 from gymnasium import spaces
 
+from .. import state as S
 from ..environment import Environment
 from .session import ProofreadingSession
 
 VERBS = {4: "merge_mode", 5: "cut_mode", 6: "split_point", 7: "switch_group",
-         8: "multicut", 9: "abort", 10: "undo", 11: "redo"}
+         8: "multicut", 9: "abort", 10: "undo", 11: "redo", 12: "path_point",
+         13: "find_path", 14: "clear_path", 15: "shatter"}
 
 
 class ProofreadingEnvironment(Environment):
@@ -46,12 +50,24 @@ class ProofreadingEnvironment(Environment):
 
     def reset(self, *, seed=None, options=None):
         edits = self.session.backend
+        options = dict(options or {})
+        if "timestamp" in options and hasattr(edits, "set_timestamp"):
+            edits.set_timestamp(options.pop("timestamp"))
         if self.reset_edits and hasattr(edits, "reset"):
             edits.reset()
         self.session = ProofreadingSession(edits)
-        obs, info = super().reset(seed=seed, options=options)
+        obs, info = super().reset(seed=seed, options=options or None)
+        self._prefetch_visible(info["json_state"])
         info["proofread"] = self.session.summary()
         return obs, info
+
+    def _prefetch_visible(self, state) -> None:
+        """Fetch each visible segment's graph in the background: a cut on it
+        is then local work only."""
+        prefetch = getattr(self.session.backend, "prefetch_segment", None)
+        if prefetch is not None:
+            for sid in S.visible_segments(state.get("segments", [])):
+                prefetch(int(sid))
 
     def _apply_action(self, action) -> None:
         kind = int(action["action_type"])
@@ -73,6 +89,15 @@ class ProofreadingEnvironment(Environment):
             state, msg, result = s.perform(state)
         elif verb == "abort":
             msg = s.abort()
+        elif verb == "path_point":
+            msg = s.add_path_point(self._renderer.pick(x, y), state)
+        elif verb == "find_path":
+            msg = s.find_path()
+        elif verb == "clear_path":
+            msg = s.clear_path()
+        elif verb == "shatter":
+            self._renderer.shatter = not getattr(self._renderer, "shatter", False)
+            msg = f"Shatter {'on' if self._renderer.shatter else 'off'}."
         else:
             state, msg, result = (s.undo if verb == "undo" else s.redo)(state)
         if result is not None:
@@ -83,6 +108,7 @@ class ProofreadingEnvironment(Environment):
     def step(self, action):
         self._event = None
         obs, reward, terminated, truncated, info = super().step(action)
+        self._prefetch_visible(info["json_state"])
         info["proofread"] = self.session.summary()
         info["proofread_event"] = self._event
         return obs, reward, terminated, truncated, info

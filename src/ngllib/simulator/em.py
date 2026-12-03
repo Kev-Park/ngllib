@@ -227,6 +227,21 @@ class EMTiles:
         except Exception:
             return None
 
+    def segment_patch(self, pos_nm, half_vox=(3, 3, 1)):
+        """(ids, centres_nm) of the finest-mip segmentation voxels in a small
+        box around a world point -- for picking near a mesh surface, where the
+        exact point sits on a boundary between supervoxels."""
+        vol = self._seg_vol(0.0)
+        if vol is None:
+            return None, None
+        res = np.asarray(vol.resolution, dtype=np.float64)
+        c = (np.asarray(pos_nm, dtype=np.float64) / res).astype(int)
+        h = np.asarray(half_vox, dtype=int)
+        lo, hi = c - h, c + h + 1
+        cut = np.asarray(vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]])[..., 0]
+        grid = np.stack(np.meshgrid(*[np.arange(a, b) for a, b in zip(lo, hi)], indexing="ij"), -1)
+        return cut.reshape(-1), (grid.reshape(-1, 3) + 0.5) * res
+
     def tile(self, pos_nm, extent_x_nm, extent_y_nm=None, max_px=1024,
              subpixel: bool = False):
         """EM z-slice tile. With subpixel=True, the fractional texel phase
@@ -426,17 +441,101 @@ def worker_mesh(source: Source, root_id: str, lod: int = 0):
     return (v, *_normals_and_faces(v, f))
 
 
-def worker_mesh_union(source: Source, root_ids, lod: int = 0):
-    """One mesh for a segment made of several whole roots (a local merge):
-    their meshes concatenated, as in worker_mesh."""
+_WORKER_FRAGMENTS: dict = {}
+
+
+def worker_mesh_parts(source: Source, root_ids, l2_ids=(), lod: int = 0):
+    """One mesh for an edited segment: whole-root meshes (a local merge) plus
+    level-2 fragment meshes (a split piece), concatenated, as in worker_mesh."""
     parts = [worker_mesh(source, str(r), lod) for r in root_ids]
+    if len(l2_ids):
+        store = _WORKER_FRAGMENTS.get(source)
+        if store is None:
+            store = _WORKER_FRAGMENTS[source] = FragmentStore(source)
+        v, f = store.get(l2_ids)
+        if len(f):
+            parts.append((v, *_normals_and_faces(v, f)))
+    if not parts:
+        raise ValueError("segment has no mesh parts")
     offsets = np.cumsum([0] + [len(p[0]) for p in parts[:-1]])
     return (np.concatenate([p[0] for p in parts]),
             np.concatenate([p[1] for p in parts]),
             np.concatenate([p[2] + o for p, o in zip(parts, offsets)]).astype("i4"))
 
 
+def worker_region_svs(source: Source, pos, xs_scale, factor: float = 1.6):
+    """Distinct supervoxels in a region `factor` times the 2D pane, for the
+    edits to map ahead of a pan (live segmentation only)."""
+    from . import pane2d
+
+    em = _worker_em(source)
+    pos_nm = np.asarray(pos, dtype=np.float64) * source.voxel_nm
+    ext = pane2d.pane_extents_nm(xs_scale, source.canonical_nm)
+    k = max(1.0, float(factor))
+    ids = em.label_ids(pos_nm, ext[0] * k, ext[1] * k, tuple(int(n * k) for n in pane2d.LABEL_SIZE))
+    return None if ids is None else np.unique(ids)
+
+
+class FragmentStore:
+    """Level-2 mesh fragments of a graphene source, with a byte-bounded LRU.
+
+    A split piece has no mesh of its own on any server; it is drawn from the
+    fragments of its level-2 nodes. A few nodes have no fragment (empty
+    nodes: 15 of 421 on one FlyWire root), which are skipped. CloudVolume
+    fetches one id per call, so the fetches run on a thread pool.
+    """
+
+    LRU_BYTES = 256 << 20
+
+    def __init__(self, source: Source, workers: int = 16):
+        from collections import OrderedDict
+
+        from cloudvolume import CloudVolume
+
+        self._vol = CloudVolume(source.dataset.seg_url, use_https=True, progress=False,
+                                cache=source.cache_dir or False)
+        self._cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._bytes = 0
+        self._workers = workers
+
+    def _fetch(self, l2: int):
+        try:
+            m = self._vol.mesh.get([l2], bypass=True, allow_missing=True,
+                                   deduplicate_chunk_boundaries=False)
+        except Exception:  # noqa: BLE001 - a missing or undecodable fragment is skipped
+            return None
+        mesh = m.get(l2) if hasattr(m, "get") else m
+        if mesh is None:
+            return None
+        return np.asarray(mesh.vertices, dtype="f4"), np.asarray(mesh.faces, dtype="i4")
+
+    def get(self, l2_ids) -> tuple[np.ndarray, np.ndarray]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        ids = [int(i) for i in l2_ids]
+        missing = [i for i in ids if i not in self._cache]
+        if missing:
+            with ThreadPoolExecutor(self._workers) as pool:
+                for i, got in zip(missing, pool.map(self._fetch, missing)):
+                    if got is not None:
+                        self._cache[i] = got
+                        self._bytes += got[0].nbytes + got[1].nbytes
+        parts = [self._cache[i] for i in ids if i in self._cache]
+        for i in ids:
+            if i in self._cache:
+                self._cache.move_to_end(i)
+        while self._bytes > self.LRU_BYTES and len(self._cache) > len(ids):
+            _, old = self._cache.popitem(last=False)
+            self._bytes -= old[0].nbytes + old[1].nbytes
+        if not parts:
+            return np.zeros((0, 3), "f4"), np.zeros((0, 3), "i4")
+        offsets = np.cumsum([0] + [len(p[0]) for p in parts[:-1]])
+        return (np.concatenate([p[0] for p in parts]),
+                np.concatenate([p[1] + o for p, o in zip(parts, offsets)]))
+
+
 def _normals_and_faces(v, f):
+    """(smooth vertex normals f4, faces) for a mesh."""
     e1 = v[f[:, 1]] - v[f[:, 0]]
     e2 = v[f[:, 2]] - v[f[:, 0]]
     fn = np.cross(e1, e2)
@@ -479,6 +578,7 @@ class MeshStore:
                                 cache=source.cache_dir or False, progress=False)
         self._meshes: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = (
             OrderedDict())
+        self._fallback = None
         self._bytes = 0
         if lru_bytes is None:
             mb = os.environ.get("NGL_NATIVE_MESH_LRU_MB")
@@ -512,7 +612,19 @@ class MeshStore:
             mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
             break
         if mesh is None:
-            m = self._vol.mesh.get(int(root_id))
+            try:
+                m = self._vol.mesh.get(int(root_id))
+            except Exception:
+                # A static export (mesh_url) lacks roots made after it -- e.g.
+                # ones from an older timestamp; the graphene source has them all.
+                if not self.source.dataset.mesh_url:
+                    raise
+                if self._fallback is None:
+                    from cloudvolume import CloudVolume
+
+                    self._fallback = CloudVolume(self.source.dataset.seg_url, use_https=True,
+                                                 progress=False)
+                m = self._fallback.mesh.get(int(root_id))
             mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
         entry = (np.asarray(mesh.vertices, dtype="f4"),
                  np.asarray(mesh.faces, dtype="i4"))

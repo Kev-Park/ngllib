@@ -58,6 +58,7 @@ class FakeGraph:
         return np.asarray(sorted(out), dtype=np.uint64).reshape(-1, 2)
 
     def atomic_edges(self, root, bounds):
+        self.calls.append("atomic_edges")
         return np.asarray([e for e in EDGES if SV[e[0]][1] == root
                            and self._in(e[0], bounds) and self._in(e[1], bounds)],
                           dtype=np.uint64).reshape(-1, 2)
@@ -67,8 +68,8 @@ def P(i):
     return (S[i], (float(i), 0.0, 0.0))
 
 
-def edits():
-    return LocalEdits(FakeGraph(), GEOM)
+def edits(**kw):
+    return LocalEdits(FakeGraph(), GEOM, **kw)
 
 
 # ---------------------------------------------------------------- geometry
@@ -100,7 +101,7 @@ def test_merge_undo_redo():
     new = r.added[0]
     assert set(r.removed) == {R1, R2} and e.is_local(new)
     assert set(e.resolve(list(S.values())).tolist()) == {new}
-    assert e.mesh_parts(new) == sorted([R1, R2])
+    assert e.mesh_parts(new) == {"roots": sorted([R1, R2]), "l2": []}
     v = e.version
     e.undo()
     assert e.resolve([S[1], S[8]]).tolist() == [R1, R2] and e.version > v
@@ -120,7 +121,9 @@ def test_split_separates_sources_from_sinks():
     got = e.resolve([S[i] for i in range(1, 7)]).tolist()
     assert got[0] != got[5] and set(got) == set(r.added)
     assert e.resolve([S[7]]).tolist() == [R2]
-    assert e.mesh_parts(r.added[0]) is None        # split pieces are partial roots
+    a, b = (e.mesh_parts(i) for i in r.added)
+    assert not a["roots"] and not b["roots"]       # pieces are drawn from level-2 fragments
+    assert set(a["l2"]).isdisjoint(b["l2"]) and set(a["l2"]) | set(b["l2"]) == set(L2.values())
     e.undo()
     assert e.resolve([S[1], S[6]]).tolist() == [R1, R1]
 
@@ -149,6 +152,35 @@ def test_reset_drops_every_edit():
     e.merge(P(2), P(7))
     e.reset()
     assert e.resolve([S[1], S[7]]).tolist() == [R1, R2]
+
+
+def test_set_timestamp_drops_edits_and_bumps_version():
+    e = edits()
+    e.merge(P(2), P(7))
+    v = e.version
+    e.set_timestamp(1.6e9)
+    assert e.timestamp == 1.6e9 and e.version > v
+    assert e.resolve([S[1], S[7]]).tolist() == [R1, R2]
+
+
+def test_prefetch_point_makes_the_cut_reuse_its_fetches():
+    e = edits(prefetch_workers=1)            # one worker: FIFO, so a no-op job waits for it
+    e.prefetch_segment(R1)
+    e.prefetch_point(S[1])
+    e._pool.submit(lambda: None).result()
+    before = e.graph.calls.count("atomic_edges")
+    e.split([P(1)], [P(2)])                  # both points in chunk 0: already fetched
+    assert e.graph.calls.count("atomic_edges") == before
+    assert e.graph.calls.count("l2_edges") == 1
+
+
+def test_find_path_runs_through_the_segment():
+    path = edits().find_path(P(1), P(6))
+    assert path.shape == (3, 3)
+    assert path[0].tolist() == [1.0, 0.0, 0.0] and path[-1].tolist() == [6.0, 0.0, 0.0]
+    assert np.allclose(path[1], GEOM.chunk_center_nm([L2[1]])[0])
+    with pytest.raises(EditError):
+        edits().find_path(P(1), P(7))
 
 
 # ---------------------------------------------------------------- tool state machine
@@ -200,6 +232,31 @@ def test_multicut_validation_and_perform():
     state, msg, res = s.perform(state)
     assert res is not None and len(state["segments"]) == 2
     assert s.summary()["multicut"]["red"] == []
+
+
+def test_path_tool():
+    e = edits()
+    s = ProofreadingSession(e)
+    state = {"segments": [str(R1)]}
+    assert s.find_path().startswith("Select a source")
+    assert s.add_path_point(pick(1, e), state) == "Path source set."
+    assert s.add_path_point(pick(7, e), state) == "The selected supervoxel is of an unselected segment"
+    assert s.add_path_point(pick(6, e), state) == "Path target set."
+    assert s.find_path() == "Path found (3 points)."
+    assert len(s.summary()["path"]["nm"]) == 3
+    s.clear_path()
+    assert s.summary()["path"] == {"points": [], "nm": None}
+
+
+def test_remote_edits_refuse_while_viewing_the_past():
+    from ngllib.proofread import RemoteEdits
+
+    sess = _Session(_Resp(content=np.asarray([R1, R2], dtype=np.uint64).tobytes()))
+    r = RemoteEdits(ChunkedGraph("https://x/api", allow_writes=True, session=sess))
+    r.set_timestamp(1.6e9)
+    assert not r.can_edit
+    with pytest.raises(EditError, match="older state"):
+        r.merge(P(1), P(7))
 
 
 def test_apply_edit_keeps_hidden_segments_and_order():
@@ -308,7 +365,7 @@ def test_proofreading_env_routes_verbs(fake_renderer):
     def act(kind, x=0.0):
         return env.step({**base, "action_type": kind, "mouse_xy": np.asarray([x, 0.0], np.float32)})
 
-    assert env.action_space["action_type"].n == 12
+    assert env.action_space["action_type"].n == 16
     _, _, _, _, info = act(4)
     assert info["proofread"]["mode"] == "merge"
     act(0, 2)
@@ -320,3 +377,9 @@ def test_proofreading_env_routes_verbs(fake_renderer):
     act(4)                                              # merge mode off: clicks reach the renderer
     act(0, 3)
     assert env.renderer.calls[-1][0] == "click"
+    _, _, _, _, info = act(15)
+    assert env.renderer.shatter and info["proofread_event"]["message"] == "Shatter on."
+    act(12, 1)
+    act(12, 6)
+    _, _, _, _, info = act(13)
+    assert info["proofread"]["path"]["nm"] is not None

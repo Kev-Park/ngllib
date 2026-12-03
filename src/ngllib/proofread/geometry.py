@@ -20,6 +20,7 @@ class ChunkGeometry:
     chunk_size: tuple[int, int, int]
     voxel_offset: tuple[int, int, int]
     spatial_bits: Mapping[int, int]
+    resolution_nm: tuple[float, float, float] = (16.0, 16.0, 40.0)   # one base voxel
 
     @classmethod
     def from_cloudvolume(cls, cv: Any) -> "ChunkGeometry":
@@ -28,7 +29,15 @@ class ChunkGeometry:
         bits = {int(k): int(v) for k, v in meta.info["graph"]["spatial_bit_masks"].items()}
         offset = (tuple(int(v) for v in meta.voxel_offset(0))
                   if meta.chunks_start_at_voxel_offset else (0, 0, 0))
-        return cls(tuple(int(v) for v in meta.graph_chunk_size), offset, bits)
+        return cls(tuple(int(v) for v in meta.graph_chunk_size), offset, bits,
+                   tuple(float(v) for v in meta.resolution(0)))
+
+    def chunk_center_nm(self, ids) -> np.ndarray:
+        """(n, 3) centre of each level-2 node's chunk, in nm (a rough position:
+        the graph stores no coordinates)."""
+        size = np.asarray(self.chunk_size, dtype=np.float64)
+        vox = np.asarray(self.voxel_offset) + (self.chunk(ids) + 0.5) * size
+        return vox * np.asarray(self.resolution_nm)
 
     def layer(self, ids) -> np.ndarray:
         return (np.asarray(ids, dtype=np.uint64) >> np.uint64(64 - LAYER_BITS)).astype(np.int64)

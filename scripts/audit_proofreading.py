@@ -2,9 +2,12 @@
 
 Opens a SimulatorRenderer with live segmentation over flywire_public and
 sandboxed edits, then times every stage a proofreader waits on: reset, steady
-frames, supervoxel->segment mapping, picks, a merge and the frames after it
-(re-tint + merged mesh), a cut back apart, undo and redo. Nothing is written to
-any server. Prints one JSON summary; `--out` also writes it.
+frames, supervoxel->segment mapping, 2D and 3D picks, a merge and the frames
+after it (re-tint + merged mesh), a cut back apart (with a 1 s pause between
+its clicks, as a person takes, so the first click's prefetch can land) and the
+pieces' meshes, undo and redo, find path, shatter, and a reset into the past
+(time control). Nothing is written to any server. Prints one JSON summary;
+`--out` also writes it.
 
     PYTHONPATH=<ngllib>/src python scripts/audit_proofreading.py --out audit.json
 """
@@ -31,6 +34,7 @@ DATASET = DatasetSpec(
 START = {"position": [174232.0, 68224.0, 3870.0], "crossSectionScale": 2.0,
          "projectionOrientation": [-0.3, 0.2, 0.0, 0.93], "projectionScale": 20000.0,
          "segments": ["720575940629945091"]}
+PAST = 1.62e9            # 2021-05: FlyWire's public graph keeps its edit history
 
 
 class Timed:
@@ -47,6 +51,11 @@ class Timed:
             return out
 
         edits.resolve = resolve
+
+    def take(self, n=6):
+        out = [{"svs": k, "ms": round(t, 1)} for k, t in self.calls[:n]]
+        self.calls.clear()
+        return out
 
 
 def ms(t0):
@@ -84,13 +93,20 @@ def main():
                                      "mouse_xy": np.asarray([x, y], np.float32)})
         return ms(t), info
 
+    def wait_meshes(ids, limit=180.0):
+        t = time.monotonic()
+        while (not all(renderer._renderer.has_mesh(i) for i in ids)
+               and time.monotonic() - t < limit):
+            act(3)
+        return ms(t) if all(renderer._renderer.has_mesh(i) for i in ids) else None
+
     t0 = time.monotonic()
     env.reset(options={"state": START})
     out["reset_ms"] = ms(t0)
     out["frame_ms"] = stats([act(3)[0] for _ in range(args.frames)])
-    out["resolve_after_reset"] = [{"svs": n, "ms": round(t, 1)} for n, t in timed.calls[:6]]
+    out["resolve_after_reset"] = timed.take()
 
-    # Picks over a grid of the 2D pane; find two neighbouring segments.
+    # 2D picks over a grid; find two different segments, and two points of one.
     pick_ms, picks = [], []
     for y in range(150, 801, 130):
         for x in range(120, 781, 130):
@@ -99,48 +115,85 @@ def main():
             pick_ms.append(ms(t))
             if p is not None:
                 picks.append(((x, y), p))
-    out["pick_ms"] = stats(pick_ms)
-    roots = {}
+    out["pick2d_ms"] = stats(pick_ms)
+    t3, hits3 = [], 0
+    for y in range(200, 801, 150):
+        for x in range(1000, 1701, 175):
+            t = time.monotonic()
+            p = renderer.pick(float(x), float(y))
+            t3.append(ms(t))
+            hits3 += p is not None
+    out["pick3d"] = {"ms": stats(t3), "hits": hits3, "tries": len(t3)}
+    by_root: dict[int, list] = {}
     for xy, p in picks:
-        roots.setdefault(p.root, xy)
-    if len(roots) < 2:
-        out["error"] = f"fewer than two segments under the pick grid ({len(roots)})"
+        by_root.setdefault(p.root, []).append(xy)
+    if len(by_root) < 2:
+        out["error"] = f"fewer than two segments under the pick grid ({len(by_root)})"
         print(json.dumps(out, indent=1))
         return
-    (ra, a), (rb, b) = list(roots.items())[:2]
+    (ra, pa), (rb, pb) = list(by_root.items())[:2]
+    a, b = pa[0], pb[0]
     out["merge_pair"] = {"a": [ra, a], "b": [rb, b]}
 
-    timed.calls.clear()
-    out["merge_mode_ms"] = act(4)[0]
-    out["merge_first_pick_ms"] = act(0, *a)[0]
-    dt, info = act(0, *b)
-    ev = info["proofread_event"]
-    out["merge"] = {"step_ms": dt, "edit_ms": round(ev["edit"]["seconds"] * 1e3, 1) if ev["edit"] else None,
-                    "message": ev["message"], "segments": info["json_state"]["segments"]}
-    out["frames_after_merge_ms"] = stats([act(3)[0] for _ in range(10)])
-    new = info["json_state"]["segments"][0]
-    t0 = time.monotonic()
-    while not renderer._renderer.has_mesh(new) and time.monotonic() - t0 < 120:
-        act(3)
-    out["merged_mesh_on_screen_ms"] = ms(t0) if renderer._renderer.has_mesh(new) else None
-    out["resolve_after_merge"] = [{"svs": n, "ms": round(t, 1)} for n, t in timed.calls[:6]]
     act(4)
-
-    timed.calls.clear()
-    act(5)
     act(0, *a)
     dt, info = act(0, *b)
     ev = info["proofread_event"]
+    out["merge"] = {"step_ms": dt, "edit_ms": round(ev["edit"]["seconds"] * 1e3, 1) if ev["edit"] else None,
+                    "message": ev["message"]}
+    merged = [str(x) for x in ev["edit"]["added"]] if ev["edit"] else []
+    out["frames_after_merge_ms"] = stats([act(3)[0] for _ in range(10)])
+    out["merged_mesh_ms"] = wait_meshes(merged)
+    out["resolve_after_merge"] = timed.take()
+    act(4)
+
+    act(5)
+    act(0, *a)
+    time.sleep(1.0)                                   # a person's pause between clicks
+    dt, info = act(0, *b)
+    ev = info["proofread_event"]
     out["cut"] = {"step_ms": dt, "edit_ms": round(ev["edit"]["seconds"] * 1e3, 1) if ev["edit"] else None,
-                  "message": ev["message"], "segments": info["json_state"]["segments"]}
+                  "message": ev["message"]}
+    pieces = [str(x) for x in ev["edit"]["added"]] if ev["edit"] else []
     out["frames_after_cut_ms"] = stats([act(3)[0] for _ in range(10)])
-    out["resolve_after_cut"] = [{"svs": n, "ms": round(t, 1)} for n, t in timed.calls[:6]]
+    out["piece_meshes_ms"] = wait_meshes(pieces)
+    out["piece_mesh_parts"] = {p: {k: len(v) for k, v in edits.mesh_parts(int(p)).items()} for p in pieces}
+    out["resolve_after_cut"] = timed.take()
     act(5)
 
-    dt, info = act(10)
-    out["undo"] = {"step_ms": dt, "segments": info["json_state"]["segments"]}
-    dt, info = act(11)
-    out["redo"] = {"step_ms": dt, "segments": info["json_state"]["segments"]}
+    dt, _ = act(10)
+    out["undo_ms"] = dt
+    dt, _ = act(11)
+    out["redo_ms"] = dt
+    dt, _ = act(10)
+    act(5)                                            # cut again: every fetch now cached
+    act(0, *a)
+    dt, info = act(0, *b)
+    ev = info["proofread_event"]
+    out["cut_cached"] = {"step_ms": dt, "edit_ms": round(ev["edit"]["seconds"] * 1e3, 1) if ev["edit"] else None}
+    act(5)
+
+    same = next((pts for pts in by_root.values() if len(pts) >= 2), None)
+    if same is not None:
+        r = next(p.root for xy, p in picks if xy == same[0])
+        if str(r) not in info["json_state"]["segments"]:
+            act(2, *same[0])                          # double-click selects it, as a user would
+        act(12, *same[0])
+        act(12, *same[1])
+        dt, info = act(13)
+        out["find_path"] = {"step_ms": dt, "message": info["proofread_event"]["message"]}
+
+    dt, _ = act(15)
+    out["shatter_on_frame_ms"] = dt
+    out["shatter_frames_ms"] = stats([act(3)[0] for _ in range(10)])
+    act(15)
+
+    t0 = time.monotonic()
+    env.reset(options={"state": START, "timestamp": PAST})
+    out["reset_past_ms"] = ms(t0)
+    out["past_frame_ms"] = stats([act(3)[0] for _ in range(10)])
+    p = renderer.pick(float(a[0]), float(a[1]))
+    out["past_root_at_a"] = None if p is None else {"root": p.root, "present_root": ra}
     env.close()
     print(json.dumps(out, indent=1))
     if args.out:

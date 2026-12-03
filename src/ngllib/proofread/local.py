@@ -11,11 +11,19 @@ The cut is a minimum cut over the refined supervoxel graph. Public tables give
 no affinities (and refuse split_preview), so it is UNWEIGHTED there and can
 differ from the server's affinity-weighted cut; when the graph allows
 split_preview the server's own partition is used instead.
+
+Everything read from the graph is immutable at the base timestamp, so it is
+cached, and `prefetch_*` fetch it in the background before an edit needs it:
+the supervoxels around the view, a selected segment's level-2 graph, and the
+supervoxel detail of the chunk a first edit click lands in.
 """
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Iterable, Sequence
 
@@ -25,6 +33,8 @@ from scipy.sparse import csgraph
 
 from .chunkedgraph import EditError, EditResult, Point
 from .geometry import ChunkGeometry
+
+logger = logging.getLogger(__name__)
 
 SYNTHETIC_BASE = 1 << 63
 Node = tuple[str, int]                      # ("root" | "l2" | "sv", id)
@@ -51,24 +61,55 @@ class _Op:
 
 
 class LocalEdits:
+    can_edit = True     # sandboxed edits are allowed at any base timestamp
+
     def __init__(self, graph, geometry: ChunkGeometry, *, timestamp: float | None = None,
-                 refine_pad: int = 0, server_cut: bool = True):
+                 refine_pad: int = 0, server_cut: bool = True, prefetch_workers: int = 4):
         self.graph = graph
         self.geom = geometry
-        self.timestamp = timestamp
         self.refine_pad = int(refine_pad)
         self.server_cut = server_cut
         self.version = 0
-        self._segments: dict[int, _Segment] = {}
-        self._owner: dict[Node, int] = {}
-        self._touched: dict[int, int] = {}        # base root -> edited segments holding it
+        self._lock = threading.RLock()
+        self._pool = ThreadPoolExecutor(max(1, prefetch_workers), thread_name_prefix="proofread")
+        self._prefetched: set = set()
+        self.timestamp = timestamp
+        self._clear_reads()
+        self._clear_edits()
+        self._next = SYNTHETIC_BASE
+
+    def _clear_reads(self) -> None:
         self._base: dict[int, int] = {0: 0}
         self._l2: dict[int, int] = {}
         self._l2_root: dict[int, int] = {}
         self._l2_graphs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._chunk_detail: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+        self._l2_svs: dict[int, set[int]] = {}
+        self._prefetched = set()
+
+    def _clear_edits(self) -> None:
+        self._segments: dict[int, _Segment] = {}
+        self._owner: dict[Node, int] = {}
+        self._touched: dict[int, int] = {}        # base root -> edited segments holding it
         self._undo: list[_Op] = []
         self._redo: list[_Op] = []
-        self._next = SYNTHETIC_BASE
+
+    def reset(self) -> None:
+        """Drop every edit (lookup caches stay: the base graph is fixed)."""
+        with self._lock:
+            self._clear_edits()
+            self.version += 1
+
+    def set_timestamp(self, timestamp: float | None) -> None:
+        """View (and edit) the segmentation as of `timestamp` (None = latest).
+        Edits made against another time are dropped with the caches."""
+        with self._lock:
+            if timestamp == self.timestamp:
+                return
+            self.timestamp = timestamp
+            self._clear_reads()
+            self._clear_edits()
+            self.version += 1
 
     # ------------------------------------------------------------------ lookups
 
@@ -78,7 +119,8 @@ class LocalEdits:
         if missing:
             got = self.graph.roots(np.asarray(missing, dtype=np.uint64),
                                    timestamp=self.timestamp, **kw)
-            cache.update(zip(missing, (int(r) for r in got)))
+            with self._lock:
+                cache.update(zip(missing, (int(r) for r in got)))
         return np.fromiter((cache.get(int(s), 0) for s in sv), dtype=np.uint64, count=sv.size)
 
     def base_roots(self, svids) -> np.ndarray:
@@ -94,36 +136,92 @@ class LocalEdits:
         """Current segment of each supervoxel (0 stays 0)."""
         sv = np.asarray(svids, dtype=np.uint64).reshape(-1)
         out = self.base_roots(sv)
-        if not self._touched:
+        with self._lock:
+            touched = np.fromiter(self._touched, dtype=np.uint64)
+        if not touched.size:
             return out
-        hit = np.isin(out, np.fromiter(self._touched, dtype=np.uint64))
+        hit = np.isin(out, touched)
         if hit.any():
             idx = np.nonzero(hit)[0]
             l2 = self._l2_of(sv[idx])
-            for k, i in enumerate(idx):
-                s = int(sv[i])
-                seg = (self._owner.get(("sv", s)) or self._owner.get(("l2", int(l2[k])))
-                       or self._owner.get(("root", int(out[i]))))
-                if seg is None:
-                    raise RuntimeError(f"supervoxel {s} of edited root {int(out[i])} has no owner")
-                out[i] = seg
+            with self._lock:
+                for k, i in enumerate(idx):
+                    s = int(sv[i])
+                    seg = (self._owner.get(("sv", s)) or self._owner.get(("l2", int(l2[k])))
+                           or self._owner.get(("root", int(out[i]))))
+                    if seg is None:
+                        raise RuntimeError(f"supervoxel {s} of edited root {int(out[i])} has no owner")
+                    out[i] = seg
         return out
-
-    def mesh_parts(self, segment_id: int) -> list[int] | None:
-        """Base roots whose meshes make up this segment, or None when it holds
-        part of a root (a split piece) and so has no whole-root mesh."""
-        seg = self._segments.get(int(segment_id))
-        if seg is None:
-            return [int(segment_id)]
-        if any(kind != "root" for kind, _ in seg.nodes):
-            return None
-        return sorted(i for _, i in seg.nodes)
 
     def _segment(self, segment_id: int) -> _Segment:
         sid = int(segment_id)
         if sid in self._segments:
             return self._segments[sid]
         return _Segment(frozenset({("root", sid)}), base_roots=frozenset({sid}))
+
+    def mesh_parts(self, segment_id: int) -> dict[str, list[int]]:
+        """What this segment's mesh is assembled from: whole base roots, and
+        level-2 nodes (each has its own mesh fragment). A level-2 node a cut
+        ran through goes to the piece holding most of its supervoxels."""
+        seg = self._segments.get(int(segment_id))
+        if seg is None:
+            return {"roots": [int(segment_id)], "l2": []}
+        roots = sorted(i for k, i in seg.nodes if k == "root")
+        l2 = {i for k, i in seg.nodes if k == "l2"}
+        with self._lock:
+            parents: dict[int, int] = {}
+            for k, s in seg.nodes:
+                if k == "sv" and s in self._l2:
+                    parents[self._l2[s]] = parents.get(self._l2[s], 0) + 1
+            for p, mine in parents.items():
+                counts: dict[int, int] = {}
+                for s in self._l2_svs.get(p, ()):
+                    o = self._owner.get(("sv", s))
+                    if o is not None:
+                        counts[o] = counts.get(o, 0) + 1
+                best = max(counts.items(), key=lambda kv: (kv[1], -kv[0]))[0] if counts else None
+                if best == int(segment_id):
+                    l2.add(p)
+        return {"roots": roots, "l2": sorted(l2)}
+
+    # ------------------------------------------------------------------ prefetch
+
+    def _background(self, key, fn, *args) -> None:
+        with self._lock:
+            if key in self._prefetched:
+                return
+            self._prefetched.add(key)
+
+        def run():
+            try:
+                fn(*args)
+            except Exception as e:  # noqa: BLE001 - a failed prefetch just costs the cold path
+                logger.warning("proofread prefetch %s failed: %s", key[0], e)
+                with self._lock:
+                    self._prefetched.discard(key)
+        self._pool.submit(run)
+
+    def prefetch_supervoxels(self, svids) -> None:
+        sv = np.unique(np.asarray(svids, dtype=np.uint64))
+        with self._lock:
+            sv = np.asarray([s for s in sv if s and int(s) not in self._base], dtype=np.uint64)
+        if sv.size:
+            self._pool.submit(self._lookup, self._base, sv)
+
+    def prefetch_segment(self, segment_id: int) -> None:
+        """The level-2 graphs a split of this segment will expand."""
+        for _, r in (n for n in self._segment(segment_id).nodes if n[0] == "root"):
+            self._background(("l2graph", r), self._l2_graph, r)
+
+    def prefetch_point(self, sv: int) -> None:
+        """Supervoxel detail of the chunk an edit click landed in."""
+        def fetch():
+            root = int(self.base_roots([sv])[0])
+            chunk = tuple(int(c) for c in self.geom.chunk(self._l2_of([sv]))[0])
+            self._l2_graph(root)
+            self._detail(root, chunk)
+        self._background(("point", int(sv)), fetch)
 
     # ------------------------------------------------------------------ bookkeeping
 
@@ -152,12 +250,13 @@ class LocalEdits:
 
     def _swap(self, removed: dict[int, _Segment], added: dict[int, _Segment],
               implicit: set[int]) -> None:
-        for sid in removed:
-            self._remove(sid)
-        for sid, seg in added.items():
-            if sid not in implicit:
-                self._add(sid, seg)
-        self.version += 1
+        with self._lock:
+            for sid in removed:
+                self._remove(sid)
+            for sid, seg in added.items():
+                if sid not in implicit:
+                    self._add(sid, seg)
+            self.version += 1
 
     def _apply(self, kind: str, removed: dict[int, _Segment], added: dict[int, _Segment],
                t0: float) -> EditResult:
@@ -167,15 +266,6 @@ class LocalEdits:
         self._redo.clear()
         return EditResult(kind, tuple(removed), tuple(added), len(self._undo),
                           time.monotonic() - t0)
-
-    def reset(self) -> None:
-        """Drop every edit (lookup caches stay: the base graph is fixed)."""
-        self._segments.clear()
-        self._owner.clear()
-        self._touched.clear()
-        self._undo.clear()
-        self._redo.clear()
-        self.version += 1
 
     def undo(self) -> EditResult:
         if not self._undo:
@@ -239,53 +329,76 @@ class LocalEdits:
     def _expand_roots(self, seg: _Segment) -> _Segment:
         """Replace every whole-root node by that root's level-2 graph."""
         nodes, l2_edges = set(seg.nodes), set(seg.l2_edges)
-        for kind, r in seg.nodes:
-            if kind != "root":
-                continue
-            l2, edges = self._l2_graph(r)
+        roots = [r for k, r in seg.nodes if k == "root"]
+        for r, (l2, edges) in zip(roots, self._pool.map(self._l2_graph, roots)):
             nodes.discard(("root", r))
             nodes.update(("l2", int(x)) for x in l2)
             l2_edges.update(_edge(int(a), int(b)) for a, b in edges)
         return _Segment(frozenset(nodes), frozenset(l2_edges), seg.sv_edges, seg.base_roots)
 
     def _l2_graph(self, root: int) -> tuple[np.ndarray, np.ndarray]:
-        if root not in self._l2_graphs:
-            edges = np.asarray(self.graph.l2_edges(root), dtype=np.uint64).reshape(-1, 2)
-            if edges.size:
-                l2 = np.unique(edges)
-            else:   # a single level-2 node has no edges; find it from a leaf
-                l2 = np.unique(self._l2_of(self.graph.leaves(root)[:1]))
+        hit = self._l2_graphs.get(root)
+        if hit is not None:
+            return hit
+        edges = np.asarray(self.graph.l2_edges(root), dtype=np.uint64).reshape(-1, 2)
+        if edges.size:
+            l2 = np.unique(edges)
+        else:   # a single level-2 node has no edges; find it from a leaf
+            l2 = np.unique(self._l2_of(self.graph.leaves(root)[:1]))
+        with self._lock:
             self._l2_graphs[root] = (l2, edges)
             self._l2_root.update((int(x), root) for x in l2)
-        return self._l2_graphs[root]
+        return l2, edges
+
+    def _detail(self, root: int, chunk: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
+        """(supervoxels of `root` in `chunk`, its supervoxel edges within one
+        chunk of it), cached per (root, chunk) so a prefetch is reused."""
+        key = (root, chunk, self.timestamp)
+        hit = self._chunk_detail.get(key)
+        if hit is not None:
+            return hit
+        c = np.asarray(chunk)
+        leaves = np.asarray(self.graph.leaves(root, self.geom.bounds(c, c)), dtype=np.uint64)
+        edges = np.asarray(self.graph.atomic_edges(root, self.geom.bounds(c - 1, c + 1)),
+                           dtype=np.uint64).reshape(-1, 2)
+        if leaves.size:
+            self._l2_of(leaves)
+        if edges.size:
+            self._l2_of(edges.reshape(-1))
+        with self._lock:
+            self._base.update((int(s), root) for s in leaves)
+            self._base.update((int(s), root) for s in edges.reshape(-1))
+            for s in leaves:
+                self._l2_svs.setdefault(self._l2[int(s)], set()).add(int(s))
+            self._chunk_detail[key] = (leaves, edges)
+        return leaves, edges
 
     def _refine(self, seg: _Segment, point_svs: list[int]) -> _Segment:
         """Supervoxel detail in the chunks the points fall in (plus refine_pad);
         level-2 everywhere else. Edges to the one-chunk ring around that box
         are kept at supervoxel level and mapped to their level-2 node later."""
-        lo = self.geom.chunk(self._l2_of(point_svs)).min(axis=0) - self.refine_pad
-        hi = self.geom.chunk(self._l2_of(point_svs)).max(axis=0) + self.refine_pad
+        pc = self.geom.chunk(self._l2_of(point_svs))
+        lo, hi = pc.min(axis=0) - self.refine_pad, pc.max(axis=0) + self.refine_pad
         l2_nodes = np.asarray([i for k, i in seg.nodes if k == "l2"], dtype=np.uint64)
         if not l2_nodes.size:
             return seg
         ch = self.geom.chunk(l2_nodes)
-        inner = {int(x) for x in l2_nodes[np.all((ch >= lo) & (ch <= hi), axis=1)]}
+        sel = np.all((ch >= lo) & (ch <= hi), axis=1)
+        inner = {int(x) for x in l2_nodes[sel]}
         if not inner:
             return seg
-        roots = {self._l2_root[i] for i in inner}
+        jobs = sorted({(self._l2_root[int(x)], tuple(int(v) for v in c))
+                       for x, c in zip(l2_nodes[sel], ch[sel])})
+        details = list(self._pool.map(lambda j: self._detail(*j), jobs))
+        inner_arr = np.fromiter(inner, dtype=np.uint64)
         nodes, sv_edges = set(seg.nodes), set(seg.sv_edges)
-        inner_box, ring_box = self.geom.bounds(lo, hi), self.geom.bounds(lo - 1, hi + 1)
-        for r in roots:
-            leaves = np.asarray(self.graph.leaves(r, inner_box), dtype=np.uint64)
+        for leaves, edges in details:
             if leaves.size:
-                self._base.update((int(s), r) for s in leaves)
-                keep = np.isin(self._l2_of(leaves), np.fromiter(inner, dtype=np.uint64))
+                keep = np.isin(self._l2_of(leaves), inner_arr)
                 nodes.update(("sv", int(s)) for s in leaves[keep])
-            edges = np.asarray(self.graph.atomic_edges(r, ring_box), dtype=np.uint64).reshape(-1, 2)
             if edges.size:
-                self._base.update((int(s), r) for s in edges.reshape(-1))
                 l2e = self._l2_of(edges.reshape(-1)).reshape(-1, 2)
-                any_inner = np.isin(l2e, np.fromiter(inner, dtype=np.uint64)).any(axis=1)
+                any_inner = np.isin(l2e, inner_arr).any(axis=1)
                 sv_edges.update(_edge(int(a), int(b)) for a, b in edges[any_inner])
         nodes.difference_update(("l2", i) for i in inner)
         l2_edges = {e for e in seg.l2_edges if e[0] not in inner and e[1] not in inner}
@@ -322,7 +435,8 @@ class LocalEdits:
                 out.append(("root", self._base[s]))
         return out
 
-    def _components(self, seg: _Segment, cut: set) -> dict[int, _Segment]:
+    def _graph(self, seg: _Segment, cut: set = frozenset()):
+        """(nodes, sparse adjacency, sv edges kept, their endpoint nodes)."""
         nodes = sorted(seg.nodes)
         index = {n: i for i, n in enumerate(nodes)}
         sv_edges = [e for e in seg.sv_edges if e not in cut]
@@ -335,6 +449,10 @@ class LocalEdits:
             if ia is not None and ib is not None:
                 rows.append(ia); cols.append(ib)
         g = sparse.coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(nodes),) * 2)
+        return nodes, g.tocsr(), sv_edges, ends
+
+    def _components(self, seg: _Segment, cut: set) -> dict[int, _Segment]:
+        nodes, g, sv_edges, ends = self._graph(seg, cut)
         n, labels = csgraph.connected_components(g, directed=False)
         groups: dict[int, set[Node]] = {}
         for node, lab in zip(nodes, labels):
@@ -351,6 +469,32 @@ class LocalEdits:
     def _component_of(self, seg: _Segment, comps: dict[int, _Segment], svids) -> list[int]:
         ends = self._node_of(seg, svids)
         return [next(lab for lab, c in comps.items() if n in c.nodes) for n in ends]
+
+    # ------------------------------------------------------------------ find path
+
+    def find_path(self, a: Point, b: Point) -> np.ndarray:
+        """(n, 3) nm points along a shortest path through the segment between
+        two of its points -- level-2 chunk centres between the two clicks, so
+        as rough as FlyWire's own. Raises if they are not on one segment."""
+        ra, rb = (int(r) for r in self.resolve([a[0], b[0]]))
+        if not ra or ra != rb:
+            raise EditError("Both path points must be on the same segment")
+        seg = self._expand_roots(self._segment(ra))
+        nodes, g, _, _ = self._graph(seg)
+        index = {n: i for i, n in enumerate(nodes)}
+        ia, ib = (index[n] for n in self._node_of(seg, [int(a[0]), int(b[0])]))
+        _, pred = csgraph.shortest_path(g, directed=False, unweighted=True, indices=ia,
+                                        return_predecessors=True)
+        if pred[ib] < 0 and ia != ib:
+            raise EditError("No path between the two points")
+        chain, i = [], ib
+        while i >= 0:
+            chain.append(i)
+            i = pred[i] if i != ia else -9999
+        chain.reverse()
+        l2 = [nodes[i][1] if nodes[i][0] == "l2" else self._l2[nodes[i][1]] for i in chain]
+        mid = self.geom.chunk_center_nm(np.asarray(l2, dtype=np.uint64))[1:-1]
+        return np.vstack([np.asarray(a[1], float), mid.reshape(-1, 3), np.asarray(b[1], float)])
 
 
 def _min_cut(edges, sources: list[int], sinks: list[int]) -> set:
