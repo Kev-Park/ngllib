@@ -526,6 +526,15 @@ class SimulatorRenderer:
         shattered = np.where(mask, sv, 0).astype(np.uint64)
         return shattered, tuple(str(int(s)) for s in np.unique(shattered[shattered != 0]))
 
+    def view_box_nm(self) -> tuple[np.ndarray, np.ndarray]:
+        """(lo, hi) nm of what the 2D pane shows, one section deep either
+        side: where an edit tool's next click will most likely land."""
+        st = self._state
+        pos_nm = np.asarray(st["position"], dtype=np.float64) * self._voxel_nm
+        ext = pane_extents_nm(st["crossSectionScale"], self._canonical_nm)
+        half = np.asarray([ext[0] / 2, ext[1] / 2, self._voxel_nm[2]])
+        return pos_nm - half, pos_nm + half
+
     def pick(self, x_css: float, y_css: float):
         """The `ngllib.proofread.Pick` under a click: supervoxel, its current
         segment, and the point in nm -- what an edit tool consumes. None for

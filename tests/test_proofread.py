@@ -167,11 +167,62 @@ def test_prefetch_point_makes_the_cut_reuse_its_fetches():
     e = edits(prefetch_workers=1)            # one worker: FIFO, so a no-op job waits for it
     e.prefetch_segment(R1)
     e.prefetch_point(S[1])
-    e._pool.submit(lambda: None).result()
+    e._bg.submit(lambda: None).result()
     before = e.graph.calls.count("atomic_edges")
     e.split([P(1)], [P(2)])                  # both points in chunk 0: already fetched
     assert e.graph.calls.count("atomic_edges") == before
     assert e.graph.calls.count("l2_edges") == 1
+
+
+def test_prefetch_view_covers_the_second_click():
+    e = edits(prefetch_workers=1)
+    lo = np.asarray(GEOM.voxel_offset) * GEOM.resolution_nm
+    hi = lo + np.asarray(GEOM.chunk_size) * 3 * np.asarray(GEOM.resolution_nm)
+    e.prefetch_view(R1, lo, hi)
+    for _ in range(3):                       # the view job queues one job per chunk
+        e._bg.submit(lambda: None).result()
+    before = e.graph.calls.count("atomic_edges")
+    e.split([P(1)], [P(6)])                  # spans all three chunks: none fetched now
+    assert e.graph.calls.count("atomic_edges") == before
+
+
+def test_concurrent_requests_share_one_fetch():
+    import threading
+
+    e = edits()
+    gate, calls = threading.Event(), []
+
+    def slow(x):
+        calls.append(x)
+        gate.wait(2)
+        return x * 2
+
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(e._shared(("k",), slow, 21)))
+               for _ in range(4)]
+    for t in threads:
+        t.start()
+    gate.set()
+    for t in threads:
+        t.join()
+    assert out == [42] * 4 and calls == [21]
+
+
+def test_vectorized_tint_matches_per_segment_blend():
+    from ngllib.simulator.colors import segment_color
+    from ngllib.simulator.pane2d import tint_visible
+
+    rng = np.random.default_rng(0)
+    ids = rng.choice(np.asarray([0, 5, 720575940629945091, 9223372036854775811], dtype=np.uint64),
+                     size=(40, 30))
+    rgb = rng.uniform(0, 255, (40, 30, 3)).astype(np.float32)
+    want = rgb.copy()
+    for rid in (5, 9223372036854775811):
+        m = ids == rid
+        want[m] = 0.5 * (np.asarray(segment_color(rid)) * 255.0)[None, :] + 0.5 * want[m]
+    got = rgb.copy()
+    tint_visible(got, ids, ["5", "9223372036854775811"])
+    assert np.array_equal(got, want)
 
 
 def test_find_path_runs_through_the_segment():

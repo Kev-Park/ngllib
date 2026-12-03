@@ -63,11 +63,19 @@ class ProofreadingEnvironment(Environment):
 
     def _prefetch_visible(self, state) -> None:
         """Fetch each visible segment's graph in the background: a cut on it
-        is then local work only."""
-        prefetch = getattr(self.session.backend, "prefetch_segment", None)
-        if prefetch is not None:
-            for sid in S.visible_segments(state.get("segments", [])):
-                prefetch(int(sid))
+        is then local work only. While an edit tool is on, also fetch the
+        supervoxel detail of the view, where its next click will land."""
+        edits = self.session.backend
+        visible = [int(s) for s in S.visible_segments(state.get("segments", []))]
+        if hasattr(edits, "prefetch_segment"):
+            for sid in visible:
+                edits.prefetch_segment(sid)
+        s = self.session
+        tool_on = s.mode is not None or s.multicut.root is not None or s.path_points
+        if tool_on and hasattr(edits, "prefetch_view") and hasattr(self._renderer, "view_box_nm"):
+            lo, hi = self._renderer.view_box_nm()
+            for sid in visible:
+                edits.prefetch_view(sid, lo, hi)
 
     def _apply_action(self, action) -> None:
         kind = int(action["action_type"])

@@ -180,6 +180,7 @@ def main():
             act(2, *same[0])                          # double-click selects it, as a user would
         act(12, *same[0])
         act(12, *same[1])
+        time.sleep(1.0)                               # a person's pause before pressing the button
         dt, info = act(13)
         out["find_path"] = {"step_ms": dt, "message": info["proofread_event"]["message"]}
 

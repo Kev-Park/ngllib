@@ -86,6 +86,12 @@ class ProofreadingSession:
         if prefetch is not None:
             prefetch(pick.sv)
 
+    def hover(self, pick: Pick | None) -> None:
+        """For a front end with a cursor: while a tool is on, what is under
+        the mouse is the likely next click, so fetch its graph detail now."""
+        if pick is not None and pick.root and (self.mode or self.multicut.root or self.path_points):
+            self._hint(pick)
+
     # ------------------------------------------------------------------ two-point tools
 
     def toggle(self, mode: str) -> str:

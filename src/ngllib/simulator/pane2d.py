@@ -185,12 +185,27 @@ def tint_plane(plane_gray, ids, visible) -> np.ndarray:
     if not vis:
         tint_all(rgb, pid)
     else:
-        for rid in vis:
-            m = pid == rid
-            if m.any():
-                col = np.asarray(segment_color(rid)) * 255.0
-                rgb[m] = 0.5 * col[None, :] + 0.5 * rgb[m]
+        tint_visible(rgb, pid, vis)
     return np.clip(rgb, 0, 255).astype(np.uint8)
+
+
+def tint_visible(rgb: np.ndarray, ids: np.ndarray, visible) -> None:
+    """Blend each visible segment's colour 50/50 into its pixels, in place.
+
+    One pass over the image whatever the number of segments (shatter makes
+    every supervoxel a "segment", thousands of them; a per-segment mask was
+    674 ms a frame there). Arithmetic is the per-segment blend's, so pixels
+    are identical to it.
+    """
+    # Same dtype as the map: a uint64/int64 mix makes isin compare as float64,
+    # which cannot tell 18-digit ids apart.
+    vis = np.unique(np.asarray([int(v) for v in visible], dtype=ids.dtype))
+    mask = np.isin(ids, vis)
+    if not mask.any():
+        return
+    present, inv = np.unique(ids[mask], return_inverse=True)
+    cols = np.asarray([segment_color(int(r)) for r in present]) * 255.0
+    rgb[mask] = 0.5 * cols[inv.reshape(-1)] + 0.5 * rgb[mask]
 
 
 def compose_left_parts(em_gray, ids, visible) -> np.ndarray:
@@ -219,11 +234,7 @@ def compose_left_parts(em_gray, ids, visible) -> np.ndarray:
         if not vis:
             tint_all(rgb, ids)
         else:
-            for rid in vis:
-                m = ids == rid
-                if m.any():
-                    col = np.asarray(segment_color(rid)) * 255.0
-                    rgb[m] = 0.5 * col[None, :] + 0.5 * rgb[m]
+            tint_visible(rgb, ids, vis)
     if rgb.shape[:2] != (PANE_H, PANE):
         # Average rendered colours, never the uint64 root IDs. Sampling
         # at capture resolution instead loses thin labels as xs zooms out.

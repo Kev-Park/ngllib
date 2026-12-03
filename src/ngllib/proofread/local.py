@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Iterable, Sequence
 
@@ -71,7 +71,11 @@ class LocalEdits:
         self.server_cut = server_cut
         self.version = 0
         self._lock = threading.RLock()
-        self._pool = ThreadPoolExecutor(max(1, prefetch_workers), thread_name_prefix="proofread")
+        # Two pools so an edit never queues behind prefetches: `_bg` runs
+        # prefetches, `_fg` the parallel fetches an edit itself waits on.
+        self._bg = ThreadPoolExecutor(max(1, prefetch_workers), thread_name_prefix="proofread-bg")
+        self._fg = ThreadPoolExecutor(8, thread_name_prefix="proofread-fg")
+        self._inflight: dict = {}
         self._prefetched: set = set()
         self.timestamp = timestamp
         self._clear_reads()
@@ -187,6 +191,25 @@ class LocalEdits:
 
     # ------------------------------------------------------------------ prefetch
 
+    def _shared(self, key, fn, *args):
+        """fn(*args), run once however many threads ask at the same time: a
+        caller arriving while another (often a prefetch) is fetching the same
+        thing waits for that result instead of fetching it again."""
+        with self._lock:
+            fut = self._inflight.get(key)
+            owner = fut is None
+            if owner:
+                fut = self._inflight[key] = Future()
+        if owner:
+            try:
+                fut.set_result(fn(*args))
+            except BaseException as e:  # noqa: BLE001 - delivered to every waiter
+                fut.set_exception(e)
+            finally:
+                with self._lock:
+                    self._inflight.pop(key, None)
+        return fut.result()
+
     def _background(self, key, fn, *args) -> None:
         with self._lock:
             if key in self._prefetched:
@@ -200,14 +223,45 @@ class LocalEdits:
                 logger.warning("proofread prefetch %s failed: %s", key[0], e)
                 with self._lock:
                     self._prefetched.discard(key)
-        self._pool.submit(run)
+        self._bg.submit(run)
 
     def prefetch_supervoxels(self, svids) -> None:
         sv = np.unique(np.asarray(svids, dtype=np.uint64))
         with self._lock:
             sv = np.asarray([s for s in sv if s and int(s) not in self._base], dtype=np.uint64)
         if sv.size:
-            self._pool.submit(self._lookup, self._base, sv)
+            self._bg.submit(self._lookup, self._base, sv)
+
+    def prefetch_view(self, segment_id: int, lo_nm, hi_nm, max_chunks: int = 16) -> None:
+        """Supervoxel detail of every chunk of the segment inside a box (the
+        view): an edit tool is on, so its next click is most likely there."""
+        lo_nm, hi_nm = np.asarray(lo_nm, float), np.asarray(hi_nm, float)
+        key = ("view", int(segment_id), *np.round(lo_nm / 1000).astype(int), *np.round(hi_nm / 1000).astype(int))
+
+        def run():
+            seg = self._segment(segment_id)
+            l2 = [i for k, i in seg.nodes if k == "l2"]
+            for _, r in (n for n in seg.nodes if n[0] == "root"):
+                l2.extend(int(x) for x in self._l2_graph(r)[0])
+            if not l2:
+                return
+            ch = self.geom.chunk(np.asarray(l2, dtype=np.uint64))
+            res = np.asarray(self.geom.resolution_nm)
+            size = np.asarray(self.geom.chunk_size)
+            start = (np.asarray(self.geom.voxel_offset) + ch * size) * res
+            stop = start + size * res
+            inside = np.all((start <= hi_nm) & (stop >= lo_nm), axis=1)
+            jobs = sorted({(self._l2_root[int(x)], tuple(int(v) for v in c))
+                           for x, c in zip(np.asarray(l2)[inside], ch[inside])})[:max_chunks]
+            for job in jobs:
+                self._bg.submit(self._quiet_detail, *job)
+        self._background(key, run)
+
+    def _quiet_detail(self, root, chunk) -> None:
+        try:
+            self._detail(root, chunk)
+        except Exception as e:  # noqa: BLE001 - prefetch only
+            logger.warning("proofread chunk prefetch failed: %s", e)
 
     def prefetch_segment(self, segment_id: int) -> None:
         """The level-2 graphs a split of this segment will expand."""
@@ -330,13 +384,19 @@ class LocalEdits:
         """Replace every whole-root node by that root's level-2 graph."""
         nodes, l2_edges = set(seg.nodes), set(seg.l2_edges)
         roots = [r for k, r in seg.nodes if k == "root"]
-        for r, (l2, edges) in zip(roots, self._pool.map(self._l2_graph, roots)):
+        for r, (l2, edges) in zip(roots, self._fg.map(self._l2_graph, roots)):
             nodes.discard(("root", r))
             nodes.update(("l2", int(x)) for x in l2)
             l2_edges.update(_edge(int(a), int(b)) for a, b in edges)
         return _Segment(frozenset(nodes), frozenset(l2_edges), seg.sv_edges, seg.base_roots)
 
     def _l2_graph(self, root: int) -> tuple[np.ndarray, np.ndarray]:
+        hit = self._l2_graphs.get(root)
+        if hit is not None:
+            return hit
+        return self._shared(("l2graph", root, self.timestamp), self._fetch_l2_graph, root)
+
+    def _fetch_l2_graph(self, root: int) -> tuple[np.ndarray, np.ndarray]:
         hit = self._l2_graphs.get(root)
         if hit is not None:
             return hit
@@ -354,6 +414,12 @@ class LocalEdits:
         """(supervoxels of `root` in `chunk`, its supervoxel edges within one
         chunk of it), cached per (root, chunk) so a prefetch is reused."""
         key = (root, chunk, self.timestamp)
+        hit = self._chunk_detail.get(key)
+        if hit is not None:
+            return hit
+        return self._shared(("detail",) + key, self._fetch_detail, root, chunk, key)
+
+    def _fetch_detail(self, root, chunk, key):
         hit = self._chunk_detail.get(key)
         if hit is not None:
             return hit
@@ -389,7 +455,7 @@ class LocalEdits:
             return seg
         jobs = sorted({(self._l2_root[int(x)], tuple(int(v) for v in c))
                        for x, c in zip(l2_nodes[sel], ch[sel])})
-        details = list(self._pool.map(lambda j: self._detail(*j), jobs))
+        details = list(self._fg.map(lambda j: self._detail(*j), jobs))
         inner_arr = np.fromiter(inner, dtype=np.uint64)
         nodes, sv_edges = set(seg.nodes), set(seg.sv_edges)
         for leaves, edges in details:
