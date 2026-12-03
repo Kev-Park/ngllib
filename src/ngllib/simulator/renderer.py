@@ -158,6 +158,11 @@ class SimulatorRenderer:
     # delaying it, so the environment warms right after reset.
     warm_after_steps = 0
 
+    # Live segmentation off unless the constructor gets `edits` (class-level so
+    # every code path, including partially built test doubles, sees them).
+    edits = None
+    shatter = False
+
     # One fetch pool per PROCESS, shared by all renderers in it (a runner hosts
     # many threaded envs): GIL-isolates chunk download/decode. Spawn context --
     # fork would inherit CUDA/EGL state.
