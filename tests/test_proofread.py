@@ -163,6 +163,19 @@ def test_set_timestamp_drops_edits_and_bumps_version():
     assert e.resolve([S[1], S[7]]).tolist() == [R1, R2]
 
 
+def test_a_fetch_straddling_a_time_switch_stays_out_of_the_new_caches():
+    e = edits()
+    fetch = e.graph.leaves
+
+    def leaves(node, bounds=None):
+        e.set_timestamp(1.6e9)               # the user switches time while this is in flight
+        return fetch(node, bounds)
+
+    e.graph.leaves = leaves
+    e._detail(R1, (0, 0, 0))
+    assert not e._chunk_detail and not e._l2_svs and S[1] not in e._base
+
+
 def test_prefetch_point_makes_the_cut_reuse_its_fetches():
     e = edits(prefetch_workers=1)            # one worker: FIFO, so a no-op job waits for it
     e.prefetch_segment(R1)

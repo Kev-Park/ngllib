@@ -397,7 +397,11 @@ class LocalEdits:
         return self._shared(("l2graph", root, self.timestamp), self._fetch_l2_graph, root)
 
     def _fetch_l2_graph(self, root: int) -> tuple[np.ndarray, np.ndarray]:
-        hit = self._l2_graphs.get(root)
+        # Write into the caches this fetch STARTED with: if set_timestamp
+        # replaced them meanwhile, the result belongs to the old time and must
+        # land in the discarded dicts, not the new ones.
+        graphs, l2_root = self._l2_graphs, self._l2_root
+        hit = graphs.get(root)
         if hit is not None:
             return hit
         edges = np.asarray(self.graph.l2_edges(root), dtype=np.uint64).reshape(-1, 2)
@@ -406,8 +410,8 @@ class LocalEdits:
         else:   # a single level-2 node has no edges; find it from a leaf
             l2 = np.unique(self._l2_of(self.graph.leaves(root)[:1]))
         with self._lock:
-            self._l2_graphs[root] = (l2, edges)
-            self._l2_root.update((int(x), root) for x in l2)
+            graphs[root] = (l2, edges)
+            l2_root.update((int(x), root) for x in l2)
         return l2, edges
 
     def _detail(self, root: int, chunk: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
@@ -420,23 +424,24 @@ class LocalEdits:
         return self._shared(("detail",) + key, self._fetch_detail, root, chunk, key)
 
     def _fetch_detail(self, root, chunk, key):
-        hit = self._chunk_detail.get(key)
+        # The caches this fetch started with (see _fetch_l2_graph).
+        details, base, l2_svs = self._chunk_detail, self._base, self._l2_svs
+        hit = details.get(key)
         if hit is not None:
             return hit
         c = np.asarray(chunk)
         leaves = np.asarray(self.graph.leaves(root, self.geom.bounds(c, c)), dtype=np.uint64)
         edges = np.asarray(self.graph.atomic_edges(root, self.geom.bounds(c - 1, c + 1)),
                            dtype=np.uint64).reshape(-1, 2)
-        if leaves.size:
-            self._l2_of(leaves)
+        parents = self._l2_of(leaves) if leaves.size else np.zeros(0, np.uint64)
         if edges.size:
             self._l2_of(edges.reshape(-1))
         with self._lock:
-            self._base.update((int(s), root) for s in leaves)
-            self._base.update((int(s), root) for s in edges.reshape(-1))
-            for s in leaves:
-                self._l2_svs.setdefault(self._l2[int(s)], set()).add(int(s))
-            self._chunk_detail[key] = (leaves, edges)
+            base.update((int(s), root) for s in leaves)
+            base.update((int(s), root) for s in edges.reshape(-1))
+            for s, p in zip(leaves, parents):
+                l2_svs.setdefault(int(p), set()).add(int(s))
+            details[key] = (leaves, edges)
         return leaves, edges
 
     def _refine(self, seg: _Segment, point_svs: list[int]) -> _Segment:
