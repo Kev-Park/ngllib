@@ -198,8 +198,19 @@ def main():
         out["find_path"] = {"step_ms": dt, "message": info["proofread_event"]["message"],
                             "root_l2_nodes": int(len(edits._l2_graph(r)[0]))}
 
+    import cProfile
+    import io
+    import pstats
+
+    prof = cProfile.Profile()
+    prof.enable()
     dt, _ = act(15)
+    prof.disable()
     out["shatter_on_frame_ms"] = dt
+    buf = io.StringIO()
+    pstats.Stats(prof, stream=buf).sort_stats("tottime").print_stats(8)
+    out["shatter_profile"] = [ln.strip() for ln in buf.getvalue().splitlines()
+                              if ln.strip() and ln.strip()[0].isdigit()][:8]
     out["shatter_frames_ms"] = stats([act(3)[0] for _ in range(10)])
     act(15)
 

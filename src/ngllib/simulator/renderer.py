@@ -587,15 +587,19 @@ class SimulatorRenderer:
             if hit is None:
                 return None
             pos_nm = np.asarray(hit, dtype=np.float64) * self._voxel_nm
-            ids, centres = self._pick_em_tiles().segment_patch(pos_nm)
-            if ids is None or not ids.any():
-                return None
-            segs = self.edits.resolve(ids)
-            mine = np.nonzero(segs == np.uint64(int(rid)))[0]
-            if not mine.size:
-                return None
-            k = mine[np.argmin(np.linalg.norm(centres[mine] - pos_nm, axis=1))]
-            return Pick(int(ids[k]), int(rid), tuple(float(v) for v in pos_nm))
+            # Widening boxes: the drawn (coarse) mesh surface can sit well off
+            # the segmentation boundary -- a +-3-voxel box found the segment
+            # for only 8 of 25 mesh-pixel picks (audit 1100420).
+            for half in ((4, 4, 1), (10, 10, 2), (24, 24, 4)):
+                ids, centres = self._pick_em_tiles().segment_patch(pos_nm, half)
+                if ids is None or not ids.any():
+                    continue
+                segs = self.edits.resolve(ids)
+                mine = np.nonzero(segs == np.uint64(int(rid)))[0]
+                if mine.size:
+                    k = mine[np.argmin(np.linalg.norm(centres[mine] - pos_nm, axis=1))]
+                    return Pick(int(ids[k]), int(rid), tuple(float(v) for v in pos_nm))
+            return None
         st = self._state
         xs = float(st["crossSectionScale"])
         world = np.asarray([st["position"][0] + (x_css - PANEL_CX_CLICK) * xs,
