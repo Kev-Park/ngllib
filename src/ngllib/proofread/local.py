@@ -545,6 +545,12 @@ class LocalEdits:
         ra, rb = (int(r) for r in self.resolve([a[0], b[0]]))
         if not ra or ra != rb:
             raise EditError("Both path points must be on the same segment")
+        ends = np.vstack([np.asarray(a[1], float), np.asarray(b[1], float)])
+        la, lb = (int(x) for x in self._l2_of([a[0], b[0]]))
+        if la == lb:
+            return ends
+        if ra not in self._segments:
+            return self._l2_path(ra, la, lb, ends)
         seg = self._expand_roots(self._segment(ra))
         nodes, g, _, _ = self._graph(seg)
         index = {n: i for i, n in enumerate(nodes)}
@@ -561,6 +567,32 @@ class LocalEdits:
         l2 = [nodes[i][1] if nodes[i][0] == "l2" else self._l2[nodes[i][1]] for i in chain]
         mid = self.geom.chunk_center_nm(np.asarray(l2, dtype=np.uint64))[1:-1]
         return np.vstack([np.asarray(a[1], float), mid.reshape(-1, 3), np.asarray(b[1], float)])
+
+
+    def _l2_path(self, root: int, la: int, lb: int, ends: np.ndarray) -> np.ndarray:
+        """Find path on an unedited root: breadth-first search straight on its
+        level-2 edge array (no per-node Python objects; big neurons have
+        tens of thousands of level-2 nodes)."""
+        return _array_path(self.geom, *self._l2_graph(root), la, lb, ends)
+
+
+def _array_path(geom: ChunkGeometry, l2: np.ndarray, edges: np.ndarray, la: int, lb: int,
+                ends: np.ndarray) -> np.ndarray:
+    """Shortest level-2 path from la to lb as nm points: the two click
+    positions with the chunk centres of the nodes between them."""
+    nodes = np.unique(np.concatenate([l2, np.asarray([la, lb], dtype=np.uint64)]))
+    e = np.searchsorted(nodes, edges.reshape(-1)).reshape(-1, 2)
+    g = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(nodes),) * 2).tocsr()
+    ia, ib = (int(np.searchsorted(nodes, np.uint64(x))) for x in (la, lb))
+    _, pred = csgraph.breadth_first_order(g, ia, directed=False, return_predecessors=True)
+    if pred[ib] < 0:
+        raise EditError("No path between the two points")
+    chain, i = [], int(pred[ib])
+    while i != ia:
+        chain.append(i)
+        i = int(pred[i])
+    mid = geom.chunk_center_nm(nodes[chain[::-1]]) if chain else np.zeros((0, 3))
+    return np.vstack([ends[:1], mid.reshape(-1, 3), ends[1:]])
 
 
 def _min_cut(edges, sources: list[int], sinks: list[int]) -> set:

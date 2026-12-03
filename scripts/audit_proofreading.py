@@ -182,7 +182,8 @@ def main():
         act(12, *same[1])
         time.sleep(1.0)                               # a person's pause before pressing the button
         dt, info = act(13)
-        out["find_path"] = {"step_ms": dt, "message": info["proofread_event"]["message"]}
+        out["find_path"] = {"step_ms": dt, "message": info["proofread_event"]["message"],
+                            "root_l2_nodes": int(len(edits._l2_graph(r)[0]))}
 
     dt, _ = act(15)
     out["shatter_on_frame_ms"] = dt

@@ -232,6 +232,10 @@ def test_find_path_runs_through_the_segment():
     assert np.allclose(path[1], GEOM.chunk_center_nm([L2[1]])[0])
     with pytest.raises(EditError):
         edits().find_path(P(1), P(7))
+    assert edits().find_path(P(1), P(2)).shape == (2, 3)    # same level-2 node: just the clicks
+    e = edits()
+    e.merge(P(2), P(7))                                      # edited segments take the general path
+    assert e.find_path(P(1), P(8)).shape[0] >= 2
 
 
 # ---------------------------------------------------------------- tool state machine
