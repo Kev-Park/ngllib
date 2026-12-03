@@ -500,6 +500,34 @@ class SimulatorRenderer:
     def _is_local(self, rid) -> bool:
         return self.edits is not None and self.edits.is_local(int(rid))
 
+    def _mesh_ids(self, segment_ids) -> list[str]:
+        """The meshes that draw these segments. A local merge of whole roots
+        is drawn from its parts' own meshes (in the merged colour), which are
+        usually already resident -- no fetch at all; anything else is its own
+        mesh."""
+        out: list[str] = []
+        for rid in segment_ids:
+            if self._is_local(rid):
+                parts = self.edits.mesh_parts(int(rid))
+                if parts["roots"] and not parts["l2"]:
+                    out += [str(r) for r in parts["roots"]]
+                    continue
+            out.append(str(rid))
+        return out
+
+    def prefetch_mesh(self, segment_id) -> None:
+        """Start fetching a segment's coarse mesh before it is selected or
+        merged (an edit's first click names it), so it is resident when shown."""
+        for rid in self._mesh_ids([segment_id]):
+            if (self._renderer is None or self._is_local(rid) or self._renderer.has_mesh(rid)
+                    or rid in self._mesh_futs or rid in self._spec_futs):
+                continue
+            try:
+                self._spec_futs[rid] = self._mesh_pool().submit(
+                    worker_mesh, self.source, rid, self.MESH_COARSE_LOD)
+            except Exception as e:  # noqa: BLE001 - prefetch only
+                logger.warning("mesh prefetch for %s failed (%s)", rid, e)
+
     def _set_labels(self, tiles: dict[str, Any], payload) -> None:
         """Store a fetched id tile. In live mode map supervoxels to segments
         (only the palette: a few thousand lookups, cached by the edits) and drop
@@ -736,7 +764,7 @@ class SimulatorRenderer:
         best_distance = float("inf")
         for rid in ids:
             depth, _, _ = self._renderer.pick_depth(
-                [rid], pos_nm, st["projectionOrientation"], zoom_nm)
+                self._mesh_ids([rid]), pos_nm, st["projectionOrientation"], zoom_nm)
             if self.click_grid is not None:
                 sample = self._cell_sample(depth[:PANE_H_3D] < 0.9999, x_css, y_css,
                                            pane_x=PANE, toolbar=TOOLBAR_3D)
@@ -790,7 +818,8 @@ class SimulatorRenderer:
         zoom_nm = float(st["projectionScale"]) * SCALE_CAL_NM
         ext = pane_extents_nm(st["crossSectionScale"], self._canonical_nm)
         depth, view, proj = self._renderer.pick_depth(
-            S.visible_segments(st["segments"]), pos_nm, quat, zoom_nm, plane_extent_nm=ext)
+            self._mesh_ids(S.visible_segments(st["segments"])), pos_nm, quat, zoom_nm,
+            plane_extent_nm=ext)
         fx = x_css * self.layout.capture_scale - PANE
         fy = y_css * self.layout.capture_scale - TOOLBAR_3D
         ix, iy = int(round(fx)), int(round(fy))
@@ -1018,7 +1047,7 @@ class SimulatorRenderer:
         # select-storm (job 991740, same mechanism as the "fresh" tile collapse).
         # `block` (resets, "fresh") keeps full-res semantics: settled = lod0.
         coarse_block = self.pane_mode == "meshblock" and not block
-        for rid in S.visible_segments(segments):
+        for rid in self._mesh_ids(S.visible_segments(segments)):
             if rid in self._mesh_futs or (self._renderer.has_mesh(rid)
                                           and rid not in self._mesh_fine):
                 continue
@@ -1125,6 +1154,11 @@ class SimulatorRenderer:
         # "meshblock": _ensure_meshes waits only until the COARSE mesh is
         # visible (never-invisible at ~0.3-0.5s), refining async as usual.
         self._ensure_meshes(ids, block=self.pane_mode == "fresh")
+        draw, colors = [], []
+        for r in ids:
+            parts = self._mesh_ids([r])
+            draw += parts
+            colors += [segment_color(int(r))] * len(parts)
         pos_nm = np.asarray(st["position"], dtype=np.float64) * self._voxel_nm
         plane = tiles["plane"]
         if plane is not None and tiles.get("ids") is not None:
@@ -1135,9 +1169,9 @@ class SimulatorRenderer:
                 tiles["plane_key"] = key
             plane = tiles["plane_rgb"]
         pane = self._renderer.render(
-            ids, pos_nm, st["projectionOrientation"],
+            draw, pos_nm, st["projectionOrientation"],
             float(st["projectionScale"]) * SCALE_CAL_NM,
-            [segment_color(int(r)) for r in ids],
+            colors,
             em_tile=plane,
             em_extent_nm=(tiles["ext"][0] * pane2d_mod.PLANE_EXT_SCALE,
                           tiles["ext"][1] * pane2d_mod.PLANE_EXT_SCALE),

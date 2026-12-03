@@ -85,12 +85,21 @@ class ProofreadingEnvironment(Environment):
         state, s = self._state, self.session
         verb = "pick" if kind == 0 else VERBS[kind]
         result = None
+
+        def picked():
+            """The pick under the click; its mesh starts loading now, since an
+            edit on it (a merge, a cut) is about to show it."""
+            p = self._renderer.pick(x, y)
+            if p is not None and hasattr(self._renderer, "prefetch_mesh"):
+                self._renderer.prefetch_mesh(p.root)
+            return p
+
         if verb == "pick":
-            state, msg, result = s.pick(self._renderer.pick(x, y), state)
+            state, msg, result = s.pick(picked(), state)
         elif verb in ("merge_mode", "cut_mode"):
             msg = s.toggle("merge" if verb == "merge_mode" else "cut")
         elif verb == "split_point":
-            msg = s.add_split_point(self._renderer.pick(x, y), state)
+            msg = s.add_split_point(picked(), state)
         elif verb == "switch_group":
             msg = s.switch_group()
         elif verb == "multicut":
@@ -98,7 +107,7 @@ class ProofreadingEnvironment(Environment):
         elif verb == "abort":
             msg = s.abort()
         elif verb == "path_point":
-            msg = s.add_path_point(self._renderer.pick(x, y), state)
+            msg = s.add_path_point(picked(), state)
         elif verb == "find_path":
             msg = s.find_path()
         elif verb == "clear_path":

@@ -116,14 +116,26 @@ def main():
             if p is not None:
                 picks.append(((x, y), p))
     out["pick2d_ms"] = stats(pick_ms)
-    t3, hits3 = [], 0
-    for y in range(200, 801, 150):
-        for x in range(1000, 1701, 175):
-            t = time.monotonic()
-            p = renderer.pick(float(x), float(y))
-            t3.append(ms(t))
-            hits3 += p is not None
-    out["pick3d"] = {"ms": stats(t3), "hits": hits3, "tries": len(t3)}
+    # 3D picks aimed at pixels the selected mesh actually covers.
+    from ngllib.simulator.pane2d import PANE, SCALE_CAL_NM, TOOLBAR_3D
+
+    st = renderer.state
+    depth, _, _ = renderer._renderer.pick_depth(
+        st["segments"], np.asarray(st["position"]) * np.asarray(DATASET.voxel_nm),
+        st["projectionOrientation"], float(st["projectionScale"]) * SCALE_CAL_NM)
+    ys, xs = np.nonzero(depth < 0.9999)
+    sel = np.random.default_rng(0).choice(len(ys), min(25, len(ys)), replace=False) if len(ys) else []
+    t3, hits3, right3 = [], 0, 0
+    scale = renderer.layout.capture_scale
+    for k in sel:
+        x_css, y_css = (PANE + xs[k] + 0.5) / scale, (TOOLBAR_3D + ys[k] + 0.5) / scale
+        t = time.monotonic()
+        p = renderer.pick(float(x_css), float(y_css))
+        t3.append(ms(t))
+        hits3 += p is not None
+        right3 += p is not None and str(p.root) == st["segments"][0]
+    out["pick3d"] = {"ms": stats(t3), "tries": len(t3), "hits": hits3,
+                     "on_selected_segment": right3, "mesh_pixels": int(len(ys))}
     by_root: dict[int, list] = {}
     for xy, p in picks:
         by_root.setdefault(p.root, []).append(xy)
@@ -137,13 +149,14 @@ def main():
 
     act(4)
     act(0, *a)
+    time.sleep(1.0)                                   # a person's pause between clicks
     dt, info = act(0, *b)
     ev = info["proofread_event"]
-    out["merge"] = {"step_ms": dt, "edit_ms": round(ev["edit"]["seconds"] * 1e3, 1) if ev["edit"] else None,
+    out["merge"] ={"step_ms": dt, "edit_ms": round(ev["edit"]["seconds"] * 1e3, 1) if ev["edit"] else None,
                     "message": ev["message"]}
     merged = [str(x) for x in ev["edit"]["added"]] if ev["edit"] else []
     out["frames_after_merge_ms"] = stats([act(3)[0] for _ in range(10)])
-    out["merged_mesh_ms"] = wait_meshes(merged)
+    out["merged_mesh_ms"] = wait_meshes(renderer._mesh_ids(merged))   # drawn from its parts
     out["resolve_after_merge"] = timed.take()
     act(4)
 
@@ -190,12 +203,18 @@ def main():
     out["shatter_frames_ms"] = stats([act(3)[0] for _ in range(10)])
     act(15)
 
+    svs = np.unique(renderer._tiles["sv_ids"])
+    svs = svs[svs != 0]
+    present = edits.base_roots(svs)
     t0 = time.monotonic()
     env.reset(options={"state": START, "timestamp": PAST})
     out["reset_past_ms"] = ms(t0)
     out["past_frame_ms"] = stats([act(3)[0] for _ in range(10)])
-    p = renderer.pick(float(a[0]), float(a[1]))
-    out["past_root_at_a"] = None if p is None else {"root": p.root, "present_root": ra}
+    past = edits.base_roots(svs)
+    out["time_control"] = {"supervoxels_in_view": int(svs.size),
+                           "segment_changed_since_past": int((past != present).sum()),
+                           "segments_present": int(np.unique(present).size),
+                           "segments_past": int(np.unique(past).size)}
     env.close()
     print(json.dumps(out, indent=1))
     if args.out:

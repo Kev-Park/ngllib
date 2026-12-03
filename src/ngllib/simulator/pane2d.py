@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from ..dataset import DatasetSpec
-from .colors import segment_color
+from .colors import segment_color, segment_colors
 
 # The dataset every constant in this module was fitted on. The simulator warns
 # when it is pointed anywhere else: it will render, but no parity claim holds.
@@ -204,7 +204,7 @@ def tint_visible(rgb: np.ndarray, ids: np.ndarray, visible) -> None:
     if not mask.any():
         return
     present, inv = np.unique(ids[mask], return_inverse=True)
-    cols = np.asarray([segment_color(int(r)) for r in present]) * 255.0
+    cols = segment_colors(present) * 255.0
     rgb[mask] = 0.5 * cols[inv.reshape(-1)] + 0.5 * rgb[mask]
 
 

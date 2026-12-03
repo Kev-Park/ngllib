@@ -221,6 +221,28 @@ def test_concurrent_requests_share_one_fetch():
     assert out == [42] * 4 and calls == [21]
 
 
+def test_vectorized_segment_colors_match_neuroglancer_port():
+    from ngllib.simulator.colors import segment_color, segment_colors
+
+    ids = [0, 1, 5, 720575940629945091, 82617098022816085, 9223372036854775811, 2**64 - 1]
+    ids += [int(x) for x in np.random.default_rng(1).integers(0, 2**63, 200, dtype=np.uint64)]
+    got = segment_colors(np.asarray(ids, dtype=np.uint64))
+    assert np.array_equal(got, np.asarray([segment_color(i) for i in ids]))
+
+
+def test_merged_segment_is_drawn_from_its_parts_meshes():
+    from ngllib.simulator.renderer import SimulatorRenderer
+
+    e = edits()
+    merged = e.merge(P(2), P(7)).added[0]
+    r = object.__new__(SimulatorRenderer)
+    r.edits = e
+    assert r._mesh_ids([str(merged)]) == sorted([str(R1), str(R2)])
+    piece = e.split([P(1)], [P(2)]).added[0]
+    assert r._mesh_ids([str(piece)]) == [str(piece)]       # a split piece has its own mesh
+    assert r._mesh_ids([str(R1)]) == [str(R1)]
+
+
 def test_vectorized_tint_matches_per_segment_blend():
     from ngllib.simulator.colors import segment_color
     from ngllib.simulator.pane2d import tint_visible
