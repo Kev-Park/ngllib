@@ -75,8 +75,9 @@ def test_segment_at_returns_old_piece_inside_flipped_segment(tiles):
 
 
 def test_segment_patch_is_composed(tiles):
+    # 3x3 patch at (3, 3) spans both old pieces (A1 at y 2-3, A2 at y 4-5)
     ids, _ = tiles.segment_patch(np.array([3 * 16 + 1, 3 * 16 + 1, 40.0]), half_vox=(1, 1, 0))
-    assert set(ids.tolist()) == {OLD_A1}
+    assert set(ids.tolist()) == {OLD_A1, OLD_A2}      # composed: no NEW_A left
 
 
 def test_no_flip_without_table(tmp_path):
