@@ -223,11 +223,18 @@ class SimulatorRenderer:
         self.cave_secret = cave_secret
         self._url_prefix, self._base_state = split_state_url(default_start_url(config_path))
         self.dataset = dataset or DatasetSpec.from_state(self._base_state)
-        if self.dataset != CALIBRATED_DATASET:
+        import dataclasses
+        # A flip re-labels the same volume; parity is about the base data.
+        if dataclasses.replace(self.dataset, flip_seg_url=None, flip_table=None) != CALIBRATED_DATASET:
             warnings.warn(
                 f"SimulatorRenderer: dataset {self.dataset} is not the one the parity "
                 f"constants were fitted on ({CALIBRATED_DATASET}); it will render, but "
                 "no parity claim holds.", stacklevel=2)
+        if edits is not None and self.dataset.flip_table:
+            # Live segmentation maps supervoxels through `edits`; the flip table
+            # keys on the static snapshot's segment ids, so the two don't mix.
+            raise ValueError("SimulatorRenderer: a flip table needs the static (precomputed) "
+                             "segmentation path; pass edits=None")
         self.edits = edits
         self.shatter = False      # FlyWire Ctrl+S: colour visible segments by supervoxel
         self._mesh_missing: set[str] = set()

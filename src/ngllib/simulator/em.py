@@ -21,6 +21,33 @@ from PIL import Image
 from ..dataset import DatasetSpec
 
 
+def load_flip_table(path: str) -> tuple[np.ndarray, np.ndarray]:
+    """(flip, allow) sorted uint64 arrays from a flip-table .npz:
+    `flip`  -- seg_url segments drawn in their older (erroneous) state;
+    `allow` -- the older snapshot's segments those cover (see compose_flip)."""
+    with np.load(path) as z:
+        return (np.unique(np.asarray(z["flip"], dtype=np.uint64)),
+                np.unique(np.asarray(z["allow"], dtype=np.uint64)))
+
+
+def compose_flip(new, old, flip, allow, exact: bool):
+    """Labels of the flipped view: `old` where `new`'s segment is flipped.
+
+    Keyed on the NEW snapshot's segment, so every boundary drawn exists in one
+    of the two snapshots. At the finest mip (`exact`) this is the whole rule:
+    a flipped unit's two states cover the same voxels. Coarser mips of the two
+    snapshots were downsampled independently, so a boundary pixel can carry a
+    NEIGHBOUR's old label (2026-12-04: 10% of sites speckled at 32 nm, 0 at
+    16 nm); there an old label is kept only if it is one of the flipped units'
+    own old segments (`allow`), else the new label stays.
+    """
+    new = np.asarray(new); old = np.asarray(old)
+    take = np.isin(new, flip)
+    if not exact:
+        take &= np.isin(old, allow)
+    return np.where(take, old, new)
+
+
 @dataclass(frozen=True)
 class Source:
     """Where a fetch worker reads from: the dataset plus an optional LOCAL-disk
@@ -107,10 +134,11 @@ class EMTiles:
             self._vols[mip] = self._open(self.dataset.em_url, mip=mip)
         return self._vols[mip]
 
-    def _seg_vol(self, target_res_nm: float):
+    def _seg_vol(self, target_res_nm: float, which: str = "seg"):
         """Seg volume at the coarsest mip still at/below target_res_nm per
         px — fetching labels at native resolution over-fetches ~64x in area
-        for typical pane extents."""
+        for typical pane extents. `which="flip"` opens the flip snapshot
+        (dataset.flip_seg_url) at the same mip."""
         if "seg_scales" not in self._vols:
             try:
                 base = self._open(self.dataset.seg_url, agglomerate=False)
@@ -128,10 +156,33 @@ class EMTiles:
                 mip = i
             else:
                 break
-        if ("seg", mip) not in self._vols:
-            self._vols[("seg", mip)] = self._open(
-                self.dataset.seg_url, agglomerate=False, mip=mip)
-        return self._vols[("seg", mip)]
+        if (which, mip) not in self._vols:
+            url = self.dataset.seg_url if which == "seg" else self.dataset.flip_seg_url
+            self._vols[(which, mip)] = self._open(url, agglomerate=False, mip=mip)
+        return self._vols[(which, mip)]
+
+    def _flip(self):
+        """(flip, allow) for this dataset, or None when it has no flip."""
+        if not (self.dataset.flip_seg_url and self.dataset.flip_table):
+            return None
+        if "flip_table" not in self._vols:
+            self._vols["flip_table"] = load_flip_table(self.dataset.flip_table)
+        return self._vols["flip_table"]
+
+    def _read(self, vol, sl):
+        return np.asarray(vol[sl])
+
+    def _labels(self, target_res_nm: float, sl):
+        """Segment ids in a voxel box at the chosen mip, flip applied."""
+        vol = self._seg_vol(target_res_nm)
+        if vol is None:
+            return None, None
+        lab = self._read(vol, sl)
+        fl = self._flip()
+        if fl is not None:
+            old = self._read(self._seg_vol(target_res_nm, "flip"), sl)
+            lab = compose_flip(lab, old, fl[0], fl[1], exact=vol.mip == 0)
+        return lab, vol
 
     def _label_cutout(self, pos_nm, extent_x_nm, extent_y_nm, out_px):
         """Raw segmentation ids on the z-slice covering the pane, or None if
@@ -146,8 +197,9 @@ class EMTiles:
         hx = int(extent_x_nm / res[0] / 2); hy = int(extent_y_nm / res[1] / 2)
         if hx < 1 or hy < 1:
             return None
-        cut = vol[cx - hx:cx + hx, cy - hy:cy + hy, z:z + 1]
-        return np.asarray(cut)[:, :, 0, 0].T
+        cut, _ = self._labels(extent_x_nm / out_px[0],
+                              np.s_[cx - hx:cx + hx, cy - hy:cy + hy, z:z + 1])
+        return cut[:, :, 0, 0].T
 
     def label_ids(self, pos_nm, extent_x_nm, extent_y_nm, out_px=(450, 433)):
         """Segmentation ids per output pixel, for NG's SHOW_ALL_SEGMENTS mode.
@@ -213,15 +265,15 @@ class EMTiles:
         zoom rather than one only visible at full resolution.
         """
         try:
-            vol = self._seg_vol(target_res_nm if target_res_nm is not None
-                                else 0.0)   # 0.0 => finest available mip
+            target = target_res_nm if target_res_nm is not None else 0.0  # 0.0 => finest mip
+            vol = self._seg_vol(target)
             if vol is None:
                 return None
             res = vol.resolution
             cx = int(pos_nm[0] / res[0])
             cy = int(pos_nm[1] / res[1])
             z = int(pos_nm[2] / res[2])
-            cut = np.asarray(vol[cx:cx + 1, cy:cy + 1, z:z + 1])
+            cut, _ = self._labels(target, np.s_[cx:cx + 1, cy:cy + 1, z:z + 1])
             rid = int(cut.reshape(-1)[0])
             return rid or None          # 0 is background, not a segment
         except Exception:
@@ -238,7 +290,8 @@ class EMTiles:
         c = (np.asarray(pos_nm, dtype=np.float64) / res).astype(int)
         h = np.asarray(half_vox, dtype=int)
         lo, hi = c - h, c + h + 1
-        cut = np.asarray(vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]])[..., 0]
+        cut, _ = self._labels(0.0, np.s_[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]])
+        cut = cut[..., 0]
         grid = np.stack(np.meshgrid(*[np.arange(a, b) for a, b in zip(lo, hi)], indexing="ij"), -1)
         return cut.reshape(-1), (grid.reshape(-1, 3) + 0.5) * res
 
@@ -579,6 +632,7 @@ class MeshStore:
         self._meshes: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = (
             OrderedDict())
         self._fallback = None
+        self._flip_vol = None
         self._bytes = 0
         if lru_bytes is None:
             mb = os.environ.get("NGL_NATIVE_MESH_LRU_MB")
@@ -611,6 +665,21 @@ class MeshStore:
                 continue
             mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
             break
+        if mesh is None and self.source.dataset.flip_seg_url:
+            # A flipped segment is drawn in its OLDER snapshot's state, whose
+            # ids only the flip snapshot's own mesh export has.
+            if self._flip_vol is None:
+                from cloudvolume import CloudVolume
+
+                self._flip_vol = CloudVolume(self.source.dataset.flip_seg_url, use_https=True,
+                                             cache=self.source.cache_dir or False, progress=False)
+            for want in range(lod, -1, -1):
+                try:
+                    m = self._flip_vol.mesh.get(int(root_id), lod=want)
+                except Exception:      # noqa: BLE001 - level/id absent there too
+                    continue
+                mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
+                break
         if mesh is None:
             try:
                 m = self._vol.mesh.get(int(root_id))

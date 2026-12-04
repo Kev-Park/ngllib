@@ -229,6 +229,13 @@ class DatasetSpec:
     # Where meshes come from when not `seg_url` -- e.g. a static precomputed
     # export of the same roots, much faster than graphene's dynamic meshes.
     mesh_url: str | None = None
+    # Error/fixed flip (simulator only): an OLDER snapshot of the same volume
+    # (e.g. m630 under seg_url m783) and an .npz flip table. Voxels whose
+    # seg_url segment is in the table's `flip` set show the older snapshot's
+    # label instead -- that segment's pre-fix (erroneous) state. See
+    # simulator.em.compose_flip.
+    flip_seg_url: str | None = None
+    flip_table: str | None = None
 
     @classmethod
     def from_state(cls, viewer_state: dict[str, Any], *, image_layer=None,
