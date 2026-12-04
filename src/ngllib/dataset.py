@@ -236,6 +236,10 @@ class DatasetSpec:
     # simulator.em.compose_flip.
     flip_seg_url: str | None = None
     flip_table: str | None = None
+    # Meshes for segments no static export has (e.g. tiny historical fragments
+    # a flip draws: m630 skips single-level-2 pieces) -- typically the graphene
+    # source, which meshes any root. Defaults to seg_url when mesh_url is set.
+    mesh_fallback_url: str | None = None
 
     @classmethod
     def from_state(cls, viewer_state: dict[str, Any], *, image_layer=None,

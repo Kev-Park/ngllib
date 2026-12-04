@@ -84,3 +84,14 @@ def test_no_flip_without_table(tmp_path):
     ds = DatasetSpec(em_url="precomputed://em", seg_url="precomputed://new", voxel_nm=(4.0, 4.0, 40.0))
     t = EMTiles(Source(ds))
     assert t._flip() is None
+
+
+def test_mesh_absent_distinguishes_missing_from_transient():
+    from ngllib.simulator.renderer import _mesh_absent
+
+    class MeshMissingError(Exception):
+        pass
+
+    assert _mesh_absent(MeshMissingError("x"))
+    assert _mesh_absent(RuntimeError("Manifest not found for segment 1."))
+    assert not _mesh_absent(TimeoutError("read timed out"))

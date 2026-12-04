@@ -29,6 +29,8 @@ from ngllib.simulator.em import load_flip_table
 
 EM = "precomputed://https://bossdb-open-data.s3.amazonaws.com/flywire/fafbv14"
 M783, M630 = "precomputed://gs://flywire_v141_m783", "precomputed://gs://flywire_v141_m630"
+# meshes any root, incl. tiny historical fragments the static exports skip (CAVE token)
+GRAPHENE = "graphene://https://prod.flywire-daf.com/segmentation/1.0/flywire_public"
 VOX = (4.0, 4.0, 40.0)
 
 
@@ -57,7 +59,8 @@ def main():
         path = os.path.join(args.tables, f"{phase}.npz")
         tables[phase] = load_flip_table(path)
         r = SimulatorRenderer(dataset=DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX,
-                                                  flip_seg_url=M630, flip_table=path),
+                                                  flip_seg_url=M630, flip_table=path,
+                                                  mesh_fallback_url=GRAPHENE),
                               left_pane=True, right_pane=True)
         envs[phase] = (Environment(backend=r, orientation="euler"), r)
 

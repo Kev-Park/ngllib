@@ -110,6 +110,12 @@ PANE_MODES = ("atomic", "progressive", "concurrent", "random", "fresh",
               "meshblock")
 
 
+def _mesh_absent(exc: BaseException) -> bool:
+    """True when no mesh source has the segment (as opposed to a transient
+    fetch failure): CloudVolume's MeshMissingError, 'Manifest not found'."""
+    return type(exc).__name__ == "MeshMissingError" or "Manifest not found" in str(exc)
+
+
 def resolve_id_payload(payload, resolve) -> np.ndarray | None:
     """A packed supervoxel tile (see em.pack_ids) mapped through `resolve`,
     one lookup per distinct supervoxel."""
@@ -225,7 +231,8 @@ class SimulatorRenderer:
         self.dataset = dataset or DatasetSpec.from_state(self._base_state)
         import dataclasses
         # A flip re-labels the same volume; parity is about the base data.
-        if dataclasses.replace(self.dataset, flip_seg_url=None, flip_table=None) != CALIBRATED_DATASET:
+        if dataclasses.replace(self.dataset, flip_seg_url=None, flip_table=None,
+                               mesh_fallback_url=None) != CALIBRATED_DATASET:
             warnings.warn(
                 f"SimulatorRenderer: dataset {self.dataset} is not the one the parity "
                 f"constants were fitted on ({CALIBRATED_DATASET}); it will render, but "
@@ -435,10 +442,17 @@ class SimulatorRenderer:
                     logger.warning("prefetched mesh failed (%s); inline fetch", e)
                     v = None
             if v is None:
-                v, f = self._meshes.get(rid)
+                try:
+                    v, f = self._meshes.get(rid)
+                except Exception as e:  # noqa: BLE001 — as the async path: draw without it
+                    logger.warning("mesh for segment %s unavailable (%s)", rid, e)
+                    if _mesh_absent(e):
+                        self._mesh_missing.add(rid)
+                    v = None
                 vn = None
-            self._renderer.load_mesh(rid, v, f, normals=vn)
-            self._record_mesh_zmax(rid, v)
+            if v is not None:
+                self._renderer.load_mesh(rid, v, f, normals=vn)
+                self._record_mesh_zmax(rid, v)
         # A reset state may already carry several selected segments; only
         # the first one has a prefetched mesh.
         self._ensure_meshes(st["segments"], block=True)
@@ -1064,8 +1078,8 @@ class SimulatorRenderer:
         # `block` (resets, "fresh") keeps full-res semantics: settled = lod0.
         coarse_block = self.pane_mode == "meshblock" and not block
         for rid in self._mesh_ids(S.visible_segments(segments)):
-            if rid in self._mesh_futs or (self._renderer.has_mesh(rid)
-                                          and rid not in self._mesh_fine):
+            if rid in self._mesh_futs or rid in self._mesh_missing or (
+                    self._renderer.has_mesh(rid) and rid not in self._mesh_fine):
                 continue
             # lod 0 when blocking (reset) or when this is the refinement
             # pass for a segment already showing its coarse level.
@@ -1121,6 +1135,8 @@ class SimulatorRenderer:
                 self._record_mesh_zmax(rid, v)
             except Exception as e:  # noqa: BLE001
                 logger.warning("mesh fetch for segment %s failed (%s)", rid, e)
+                if _mesh_absent(e):
+                    self._mesh_missing.add(rid)    # no source has it: stop refetching
                 continue
             if lod == 0:
                 self._mesh_fine.discard(rid)

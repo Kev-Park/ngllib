@@ -685,14 +685,16 @@ class MeshStore:
                 m = self._vol.mesh.get(int(root_id))
             except Exception:
                 # A static export (mesh_url) lacks roots made after it -- e.g.
-                # ones from an older timestamp; the graphene source has them all.
-                if not self.source.dataset.mesh_url:
+                # ones from an older timestamp -- and tiny historical fragments;
+                # the graphene source meshes them all.
+                ds_ = self.source.dataset
+                fallback = ds_.mesh_fallback_url or (ds_.seg_url if ds_.mesh_url else None)
+                if not fallback:
                     raise
                 if self._fallback is None:
                     from cloudvolume import CloudVolume
 
-                    self._fallback = CloudVolume(self.source.dataset.seg_url, use_https=True,
-                                                 progress=False)
+                    self._fallback = CloudVolume(fallback, use_https=True, progress=False)
                 m = self._fallback.mesh.get(int(root_id))
             mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
         entry = (np.asarray(mesh.vertices, dtype="f4"),
