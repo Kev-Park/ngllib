@@ -118,7 +118,23 @@ def measure(env, renderer, view: dict, *, live: bool, frames: int = 15) -> dict:
     return out
 
 
+def remap_segments(seg_url: str, views: list[dict]) -> list[dict]:
+    """Segment ids are per snapshot: name each view's segment by the label the
+    given volume has at the view position (v783 ids do not exist in m630)."""
+    from cloudvolume import CloudVolume
+    cv = CloudVolume(seg_url, use_https=True, progress=False, mip=0, fill_missing=True)
+    out = []
+    for v in views:
+        p = (np.asarray(v["position"]) * np.asarray(VOX) / np.asarray(cv.resolution)).astype(int)
+        cut = np.asarray(cv[p[0] - 8:p[0] + 9, p[1] - 8:p[1] + 9, p[2]:p[2] + 1]).reshape(-1)
+        ids, n = np.unique(cut[cut != 0], return_counts=True)
+        out.append({**v, "segments": [str(int(ids[np.argmax(n)]))] if len(ids) else v["segments"]})
+    return out
+
+
 def run_static(seg_url: str, views: list[dict]) -> dict:
+    if seg_url != M783:
+        views = remap_segments(seg_url, views)
     r = SimulatorRenderer(dataset=DatasetSpec(em_url=EM, seg_url=seg_url, voxel_nm=VOX),
                           left_pane=True, right_pane=True)
     env = Environment(backend=r, orientation="euler")
@@ -179,12 +195,13 @@ def main():
     ap.add_argument("--sites", type=int, default=4)
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--out")
+    ap.add_argument("--paths", default="static_m783,static_m630,live")
     args = ap.parse_args()
     views = [AUDIT_VIEW] + bank_views(args.bank, args.sites, args.seed)
     out = {"views": views}
-    for name, fn in (("static_m783", lambda: run_static(M783, views)),
-                     ("static_m630", lambda: run_static(M630, views)),
-                     ("live", lambda: run_live(views))):
+    runs = {"static_m783": lambda: run_static(M783, views), "static_m630": lambda: run_static(M630, views),
+            "live": lambda: run_live(views)}
+    for name, fn in ((k, runs[k]) for k in args.paths.split(",")):
         t0 = time.monotonic()
         try:
             out[name] = fn()

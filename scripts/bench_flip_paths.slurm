@@ -24,4 +24,4 @@ cd /scratch/kp0374/ngllib-agent
 export PYTHONUNBUFFERED=1 PYTHONPATH=$NGLLIB/src
 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
 .venv/bin/python -c "import ngllib; print('ngllib from', ngllib.__file__)"
-.venv/bin/python "$NGLLIB/scripts/bench_flip_paths.py" --bank "$BANK" --out "$NGLLIB/flip_bench_${SLURM_JOB_ID}.json"
+.venv/bin/python "$NGLLIB/scripts/bench_flip_paths.py" --bank "$BANK" --paths "${PATHS:-static_m783,static_m630,live}" --out "$NGLLIB/flip_bench_${SLURM_JOB_ID}.json"
