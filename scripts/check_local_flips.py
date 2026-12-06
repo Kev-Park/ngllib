@@ -24,7 +24,7 @@ import numpy as np
 from ngllib import Environment
 from ngllib.dataset import DatasetSpec
 from ngllib.simulator import SimulatorRenderer
-from ngllib.simulator.em import load_flip_pairs
+from ngllib.simulator.em import MeshStore, Source, load_flip_pairs, load_flip_parts, worker_mesh_parts
 
 EM = "precomputed://https://bossdb-open-data.s3.amazonaws.com/flywire/fafbv14"
 M783, M630 = "precomputed://gs://flywire_v141_m783", "precomputed://gs://flywire_v141_m630"
@@ -37,6 +37,22 @@ def make(table):
                      flip_seg_url=M630 if table else None, flip_table=table)
     r = SimulatorRenderer(dataset=ds, left_pane=True, right_pane=True, not_selected_alpha=0.3)
     return Environment(backend=r, orientation="euler"), r
+
+
+def mesh_inside(em, verts, seg, n=200, seed=0) -> float:
+    """Share of a mesh's vertices whose drawn label (+-1 voxel at 32 nm) is the
+    segment itself -- 3D/2D agreement. Surface vertices also sample the
+    neighbour, so ~0.7 is the ceiling (fixed-state baseline)."""
+    if verts is None or len(verts) == 0:
+        return float("nan")
+    rng = np.random.default_rng(seed)
+    pick = verts[rng.choice(len(verts), min(n, len(verts)), replace=False)]
+    hits = []
+    for p in pick:
+        v = (p / np.array([32.0, 32.0, 40.0])).astype(int)
+        lab, _ = em._labels(32.0, np.s_[v[0] - 1:v[0] + 2, v[1] - 1:v[1] + 2, v[2]:v[2] + 1])
+        hits.append(bool((np.asarray(lab).reshape(-1) == int(seg)).any()))
+    return float(np.mean(hits))
 
 
 def main():
@@ -54,6 +70,7 @@ def main():
     pairs = load_flip_pairs(table)
     rule_pat = {(new, out) for (old, new), out in pairs.items()}       # (fixed label, error label)
     sites = pd.read_parquet(os.path.join(args.pilot, "pilot_sites.parquet"))
+    parts = load_flip_parts(table)
     err_env, err_r = make(table)
     fix_env, fix_r = make(None)
     font = ImageFont.load_default(size=15)
@@ -81,12 +98,25 @@ def main():
             explained = float("nan")
         rec = {"site_id": int(s.site_id), "kind": s.kind, "unit_ops": int(s.unit_ops), "targeted": bool(targeted),
                "diff_px": int(diff.sum()), "diff_explained": explained}
+        # 3D/2D agreement of the segment the error is drawn as (error state),
+        # against the same test on the fixed state's segment at that point.
+        try:
+            d = int(s.drawn_as)
+            if str(d) in parts:
+                v_err, _, _ = worker_mesh_parts(err_r.source, [], parts[str(d)], 0)
+            else:
+                v_err, _ = MeshStore(err_r.source).get(str(d))
+            rec["mesh_inside_error"] = round(mesh_inside(em_e, np.asarray(v_err), d), 3)
+            v_fix, _ = MeshStore(fix_r.source).get(str(int(s.atom_new)))
+            rec["mesh_inside_fixed"] = round(mesh_inside(em_f, np.asarray(v_fix), int(s.atom_new)), 3)
+        except Exception as e:  # noqa: BLE001
+            rec["mesh_err"] = str(e)[:100]
         if i < args.render:
             tiles = []
             for env, r, picks, label in ((err_env, err_r, pe, "ERROR (local flip)"), (fix_env, fix_r, pf, "FIXED (m783)")):
                 segs = [str(x) for x in dict.fromkeys(p for p in picks if p)]
                 state = {"position": (ctr / np.asarray(VOX)).tolist(), "crossSectionScale": 0.6,
-                         "projectionScale": 9000.0, "projectionOrientation": [0, 0, 0, 1], "segments": segs}
+                         "projectionScale": 2500.0, "projectionOrientation": [0, 0, 0, 1], "segments": segs}
                 env.reset(options={"state": state})
                 rec[f"mesh_{label.split()[0].lower()}"] = all(r._renderer.has_mesh(x) for x in segs)
                 _, img = r.observe()
@@ -107,7 +137,10 @@ def main():
                "windows_with_change": int((df["diff_px"] > 0).sum()),
                "diff_explained_median": float(df["diff_explained"].median()),
                "diff_explained_min": float(df["diff_explained"].min()),
-               "meshes_ok_rendered": int(sum(r.get("mesh_error", False) and r.get("mesh_fixed", False) for r in rows))}
+               "meshes_ok_rendered": int(sum(r.get("mesh_error", False) and r.get("mesh_fixed", False) for r in rows)),
+               "mesh_inside_error_median": float(df["mesh_inside_error"].median()) if "mesh_inside_error" in df else None,
+               "mesh_inside_fixed_median": float(df["mesh_inside_fixed"].median()) if "mesh_inside_fixed" in df else None,
+               "mesh_inside_error_p10": float(df["mesh_inside_error"].quantile(.1)) if "mesh_inside_error" in df else None}
     print("SUMMARY", json.dumps(summary), flush=True)
     if imgs:
         m = Image.new("RGB", (imgs[0].width, sum(x.height for x in imgs) + 8 * (len(imgs) - 1)), (255, 255, 255))
