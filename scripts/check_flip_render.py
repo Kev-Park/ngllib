@@ -61,7 +61,8 @@ def main():
         r = SimulatorRenderer(dataset=DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX,
                                                   flip_seg_url=M630, flip_table=path,
                                                   mesh_fallback_url=GRAPHENE),
-                              left_pane=True, right_pane=True)
+                              left_pane=True, right_pane=True,
+                              not_selected_alpha=0.3)     # surrounding segmentation stays visible
         envs[phase] = (Environment(backend=r, orientation="euler"), r)
 
     rows, frames = [], []
