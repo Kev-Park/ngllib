@@ -159,7 +159,7 @@ def draw_crosshair(rgb: np.ndarray) -> None:
     rgb[cy:cy + length, cx] = 0.5 * np.array([0, 255, 0]) + 0.5 * colm
 
 
-def tint_plane(plane_gray, ids, visible) -> np.ndarray:
+def tint_plane(plane_gray, ids, visible, not_selected_alpha: float = 0.0) -> np.ndarray:
     """Colourize the 3D pane's cross-section, the way NG does.
 
     Neuroglancer draws the SAME segmentation layer on the perspective view's
@@ -181,12 +181,24 @@ def tint_plane(plane_gray, ids, visible) -> np.ndarray:
     cols = np.minimum((np.arange(w) * ids.shape[1]) // w, ids.shape[1] - 1)
     pid = ids[rows][:, cols]
     rgb = np.repeat(g.astype(np.float32)[..., None], 3, axis=2)
+    _tint(rgb, pid, visible, not_selected_alpha)
+    return np.clip(rgb, 0, 255).astype(np.uint8)
+
+
+def _tint(rgb: np.ndarray, ids: np.ndarray, visible, not_selected_alpha: float = 0.0) -> None:
+    """NG's segmentation shader: visible segments at selectedAlpha (0.5); with
+    nothing visible every segment (SHOW_ALL_SEGMENTS); otherwise the rest at
+    notSelectedAlpha (layer setting, default 0 -- a proofreader typically
+    raises it to keep the surrounding segmentation in view)."""
     vis = [int(v) for v in visible]
     if not vis:
-        tint_all(rgb, pid)
-    else:
-        tint_visible(rgb, pid, vis)
-    return np.clip(rgb, 0, 255).astype(np.uint8)
+        tint_all(rgb, ids)
+        return
+    if not_selected_alpha > 0:
+        others = ids.copy()
+        others[np.isin(ids, np.asarray(vis, dtype=ids.dtype))] = 0
+        tint_all(rgb, others, alpha=not_selected_alpha)
+    tint_visible(rgb, ids, vis)
 
 
 def tint_visible(rgb: np.ndarray, ids: np.ndarray, visible) -> None:
@@ -208,7 +220,7 @@ def tint_visible(rgb: np.ndarray, ids: np.ndarray, visible) -> None:
     rgb[mask] = 0.5 * cols[inv.reshape(-1)] + 0.5 * rgb[mask]
 
 
-def compose_left_parts(em_gray, ids, visible) -> np.ndarray:
+def compose_left_parts(em_gray, ids, visible, not_selected_alpha: float = 0.0) -> np.ndarray:
     """2D pane canvas from the CACHED raster + id map and the CURRENT selection.
 
     Splitting composition this way is what lets a selection change render with
@@ -230,11 +242,7 @@ def compose_left_parts(em_gray, ids, visible) -> np.ndarray:
             gray = Image.fromarray(np.asarray(em_gray, dtype=np.uint8)).resize(
                 (ids.shape[1], ids.shape[0]), Image.Resampling.BILINEAR)
             rgb = np.repeat(np.asarray(gray, dtype=np.float32)[..., None], 3, axis=2)
-        vis = [int(v) for v in visible]
-        if not vis:
-            tint_all(rgb, ids)
-        else:
-            tint_visible(rgb, ids, vis)
+        _tint(rgb, ids, visible, not_selected_alpha)
     if rgb.shape[:2] != (PANE_H, PANE):
         # Average rendered colours, never the uint64 root IDs. Sampling
         # at capture resolution instead loses thin labels as xs zooms out.
@@ -245,7 +253,7 @@ def compose_left_parts(em_gray, ids, visible) -> np.ndarray:
     return canvas
 
 
-def tint_all(rgb: np.ndarray, ids: np.ndarray) -> None:
+def tint_all(rgb: np.ndarray, ids: np.ndarray, alpha: float = 0.5) -> None:
     """Colour every segment in an id tile, in place.
 
     One LUT pass rather than a mask per id: a pane at this zoom holds hundreds
@@ -258,7 +266,7 @@ def tint_all(rgb: np.ndarray, ids: np.ndarray) -> None:
             lut[k] = segment_color(int(seg))
     col = lut[inv].reshape(ids.shape + (3,)) * 255.0
     nz = ids != 0
-    rgb[nz] = 0.5 * col[nz] + 0.5 * rgb[nz]
+    rgb[nz] = alpha * col[nz] + (1.0 - alpha) * rgb[nz]
 
 
 # Regions of the CAPTURE where Chrome draws UI and the simulator cannot.

@@ -203,6 +203,7 @@ class SimulatorRenderer:
         click_grid: tuple[int, int] | None = None,
         click_bounds: tuple[float, float, float, float] = (0, 23, 1800, 876),
         edits: Any = None,
+        not_selected_alpha: float = 0.0,
     ):
         if pane_mode not in PANE_MODES:
             raise ValueError(f"`pane_mode` must be one of {PANE_MODES}; got {pane_mode!r}")
@@ -244,6 +245,9 @@ class SimulatorRenderer:
                              "segmentation path; pass edits=None")
         self.edits = edits
         self.shatter = False      # FlyWire Ctrl+S: colour visible segments by supervoxel
+        # NG layer `notSelectedAlpha`: with a selection, the other segments'
+        # opacity in the 2D views (0 = only the selection, NG's default).
+        self.not_selected_alpha = float(not_selected_alpha)
         self._mesh_missing: set[str] = set()
         self._flip_parts = None
         self._region_fut = None
@@ -1189,11 +1193,12 @@ class SimulatorRenderer:
         """
         vis = S.visible_segments(self._state["segments"])
         cached = tiles.get("left_canvas")
-        if cached is not None and tiles.get("left_vis") == (vis, self.shatter):
+        key = (vis, self.shatter, self.not_selected_alpha)
+        if cached is not None and tiles.get("left_vis") == key:
             return cached
         ids, tint_vis = self._tint_inputs(tiles, vis)
-        canvas = compose_left_parts(tiles.get("em"), ids, tint_vis)
-        tiles["left_canvas"], tiles["left_vis"] = canvas, (vis, self.shatter)
+        canvas = compose_left_parts(tiles.get("em"), ids, tint_vis, self.not_selected_alpha)
+        tiles["left_canvas"], tiles["left_vis"] = canvas, key
         return canvas
 
     def _render_right(self, tiles: dict[str, Any]) -> np.ndarray:
@@ -1212,10 +1217,10 @@ class SimulatorRenderer:
         pos_nm = np.asarray(st["position"], dtype=np.float64) * self._voxel_nm
         plane = tiles["plane"]
         if plane is not None and tiles.get("ids") is not None:
-            key = ("plane_rgb", ids, self.shatter)
+            key = ("plane_rgb", ids, self.shatter, self.not_selected_alpha)
             if tiles.get("plane_key") != key:
                 tint_ids, tint_vis = self._tint_inputs(tiles, ids)
-                tiles["plane_rgb"] = tint_plane(plane, tint_ids, tint_vis)
+                tiles["plane_rgb"] = tint_plane(plane, tint_ids, tint_vis, self.not_selected_alpha)
                 tiles["plane_key"] = key
             plane = tiles["plane_rgb"]
         pane = self._renderer.render(
