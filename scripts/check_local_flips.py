@@ -103,7 +103,10 @@ def main():
         try:
             d = int(s.drawn_as)
             if str(d) in parts:
-                v_err, _, _ = worker_mesh_parts(err_r.source, [], parts[str(d)], 0)
+                l2 = parts[str(d)]
+                if len(l2) > 150:     # agreement is a vertex statistic: a node sample suffices
+                    l2 = list(np.random.default_rng(0).choice(l2, 150, replace=False))
+                v_err, _, _ = worker_mesh_parts(err_r.source, [], l2, 0)
             else:
                 v_err, _ = MeshStore(err_r.source).get(str(d))
             rec["mesh_inside_error"] = round(mesh_inside(em_e, np.asarray(v_err), d), 3)
