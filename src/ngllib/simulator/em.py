@@ -22,12 +22,41 @@ from ..dataset import DatasetSpec
 
 
 def load_flip_table(path: str) -> tuple[np.ndarray, np.ndarray]:
-    """(flip, allow) sorted uint64 arrays from a flip-table .npz:
+    """(flip, allow) sorted uint64 arrays from a flip-table .npz (empty if absent):
     `flip`  -- seg_url segments drawn in their older (erroneous) state;
     `allow` -- the older snapshot's segments those cover (see compose_flip)."""
     with np.load(path) as z:
-        return (np.unique(np.asarray(z["flip"], dtype=np.uint64)),
-                np.unique(np.asarray(z["allow"], dtype=np.uint64)))
+        get = lambda k: np.unique(np.asarray(z[k], dtype=np.uint64)) if k in z else np.zeros(0, np.uint64)
+        return get("flip"), get("allow")
+
+
+def load_flip_pairs(path: str) -> dict[tuple[int, int], int]:
+    """Local flips: {(old label, new label): drawn label} from a flip table's
+    `pair_old` / `pair_new` / `pair_out` arrays ({} when absent).
+
+    One recorded edit rearranges only a few ATOMS -- pieces of tissue with one
+    old-snapshot and one new-snapshot segment. Drawing just those atoms in
+    their pre-edit grouping shows that one error and nothing else: a missing
+    merge's detached piece keeps its old label (pair_out = old), a wrong
+    merge's split-off piece takes the label of the object it was wrongly part
+    of (pair_out = that new segment). The only boundary that changes is the
+    edit's own seam, which exists in the old snapshot."""
+    with np.load(path) as z:
+        if "pair_old" not in z:
+            return {}
+        return {(int(a), int(b)): int(c) for a, b, c in
+                zip(z["pair_old"], z["pair_new"], z["pair_out"])}
+
+
+def compose_pairs(new, old, pairs: dict[tuple[int, int], int]):
+    """Labels with every listed (old, new) atom redrawn as its pair_out."""
+    new = np.asarray(new); old = np.asarray(old)
+    if not pairs:
+        return new
+    stacked = np.stack([old.reshape(-1), new.reshape(-1)], 1)
+    uniq, inv = np.unique(stacked, axis=0, return_inverse=True)
+    out_u = np.array([pairs.get((int(a), int(b)), int(b)) for a, b in uniq], dtype=new.dtype)
+    return out_u[inv.reshape(-1)].reshape(new.shape)
 
 
 def load_flip_parts(path: str) -> dict[str, list[int]]:
@@ -177,11 +206,12 @@ class EMTiles:
         return self._vols[(which, mip)]
 
     def _flip(self):
-        """(flip, allow) for this dataset, or None when it has no flip."""
+        """(flip, allow, pairs) for this dataset, or None when it has no flip."""
         if not (self.dataset.flip_seg_url and self.dataset.flip_table):
             return None
         if "flip_table" not in self._vols:
-            self._vols["flip_table"] = load_flip_table(self.dataset.flip_table)
+            self._vols["flip_table"] = (*load_flip_table(self.dataset.flip_table),
+                                        load_flip_pairs(self.dataset.flip_table))
         return self._vols["flip_table"]
 
     def _read(self, vol, sl):
@@ -196,7 +226,14 @@ class EMTiles:
         fl = self._flip()
         if fl is not None:
             old = self._read(self._seg_vol(target_res_nm, "flip"), sl)
-            lab = compose_flip(lab, old, fl[0], fl[1], exact=vol.mip == 0)
+            new = lab
+            if len(fl[0]):
+                lab = compose_flip(new, old, fl[0], fl[1], exact=vol.mip == 0)
+            if fl[2]:
+                # Atoms key on BOTH labels, so they are evaluated on the raw
+                # snapshots and override the whole-segment rule.
+                atom = compose_pairs(new, old, fl[2])
+                lab = np.where(atom != new, atom, lab)
         return lab, vol
 
     def _label_cutout(self, pos_nm, extent_x_nm, extent_y_nm, out_px):

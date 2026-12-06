@@ -108,3 +108,40 @@ def test_flip_parts_csr_roundtrip(tmp_path):
     q = tmp_path / "plain.npz"
     np.savez(q, flip=np.array([1], np.uint64), allow=np.array([2], np.uint64))
     assert load_flip_parts(str(q)) == {}
+
+
+# ---- local flips: (old, new) atom pairs ----------------------------------
+
+X, W = 501, 502              # new segments: neuron X, split-off piece W
+A_OLD, B_OLD = 601, 602      # old: A = X's old body (+ W, a wrong merge), B = X's missing piece
+
+
+def test_compose_pairs_detaches_merge_piece_and_reattaches_split_piece():
+    from ngllib.simulator.em import compose_pairs
+    new = np.array([X, X, X, W, W], np.uint64)
+    old = np.array([A_OLD, B_OLD, B_OLD, A_OLD, A_OLD], np.uint64)
+    pairs = {(B_OLD, X): B_OLD,      # missing merge: B drawn as its own segment again
+             (A_OLD, W): X}          # wrong merge: W drawn as part of X again
+    assert compose_pairs(new, old, pairs).tolist() == [X, B_OLD, B_OLD, X, X]
+
+
+def test_compose_pairs_leaves_unlisted_atoms_at_new():
+    from ngllib.simulator.em import compose_pairs
+    new = np.array([X, W, 7], np.uint64)
+    old = np.array([A_OLD, A_OLD, 7], np.uint64)
+    assert compose_pairs(new, old, {(B_OLD, X): B_OLD}).tolist() == [X, W, 7]
+
+
+def test_pairs_only_table_drives_labels(tmp_path):
+    p = tmp_path / "local.npz"
+    np.savez(p, pair_old=np.array([B_OLD], np.uint64), pair_new=np.array([X], np.uint64),
+             pair_out=np.array([B_OLD], np.uint64))
+    ds = DatasetSpec(em_url="precomputed://em", seg_url="precomputed://new", voxel_nm=(4.0, 4.0, 40.0),
+                     flip_seg_url="precomputed://old", flip_table=str(p))
+    t = EMTiles(Source(ds))
+    new = np.full((4, 4, 1), X, np.uint64)
+    old = np.full((4, 4, 1), A_OLD, np.uint64); old[2:, :, :] = B_OLD
+    vols = {"seg": _Vol(new), "flip": _Vol(old)}
+    t._seg_vol = lambda target, which="seg": vols[which]
+    assert t.segment_at(np.array([0.0, 0.0, 0.0])) == X              # A part keeps X
+    assert t.segment_at(np.array([3 * 16 + 1, 0.0, 0.0])) == B_OLD   # B atom detached
