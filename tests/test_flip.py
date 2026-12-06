@@ -95,3 +95,16 @@ def test_mesh_absent_distinguishes_missing_from_transient():
     assert _mesh_absent(MeshMissingError("x"))
     assert _mesh_absent(RuntimeError("Manifest not found for segment 1."))
     assert not _mesh_absent(TimeoutError("read timed out"))
+
+
+def test_flip_parts_csr_roundtrip(tmp_path):
+    from ngllib.simulator.em import load_flip_parts
+
+    p = tmp_path / "t.npz"
+    np.savez(p, flip=np.array([1], np.uint64), allow=np.array([2], np.uint64),
+             cut_roots=np.array([7, 9], np.uint64), cut_offsets=np.array([0, 2, 3], np.int64),
+             cut_l2=np.array([70, 71, 90], np.uint64))
+    assert load_flip_parts(str(p)) == {"7": [70, 71], "9": [90]}
+    q = tmp_path / "plain.npz"
+    np.savez(q, flip=np.array([1], np.uint64), allow=np.array([2], np.uint64))
+    assert load_flip_parts(str(q)) == {}

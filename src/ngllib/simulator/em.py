@@ -30,6 +30,21 @@ def load_flip_table(path: str) -> tuple[np.ndarray, np.ndarray]:
                 np.unique(np.asarray(z["allow"], dtype=np.uint64)))
 
 
+def load_flip_parts(path: str) -> dict[str, list[int]]:
+    """Old segments a PARTIAL flip cuts -> the level-2 nodes drawn of them.
+
+    Flipping only some of a unit's new segments draws an old segment that
+    straddles the subset truncated (only its voxels inside the flipped region
+    show). Its whole-root mesh would then disagree with the 2D pane, so the
+    table lists, per cut segment, the level-2 nodes inside the region
+    (`cut_roots`, `cut_offsets`, `cut_l2`: CSR). Empty when absent."""
+    with np.load(path) as z:
+        if "cut_roots" not in z:
+            return {}
+        roots, off, l2 = z["cut_roots"], z["cut_offsets"], z["cut_l2"]
+        return {str(int(r)): [int(x) for x in l2[off[i]:off[i + 1]]] for i, r in enumerate(roots)}
+
+
 def compose_flip(new, old, flip, allow, exact: bool):
     """Labels of the flipped view: `old` where `new`'s segment is flipped.
 
@@ -545,7 +560,11 @@ class FragmentStore:
 
         from cloudvolume import CloudVolume
 
-        self._vol = CloudVolume(source.dataset.seg_url, use_https=True, progress=False,
+        ds_ = source.dataset
+        # Fragments live on the graphene source: seg_url in live mode, the
+        # mesh fallback when segmentation is a static export (flip datasets).
+        url = ds_.seg_url if ds_.seg_url.startswith("graphene") else (ds_.mesh_fallback_url or ds_.seg_url)
+        self._vol = CloudVolume(url, use_https=True, progress=False,
                                 cache=source.cache_dir or False)
         self._cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self._bytes = 0

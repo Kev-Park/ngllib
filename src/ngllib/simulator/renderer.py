@@ -245,6 +245,7 @@ class SimulatorRenderer:
         self.edits = edits
         self.shatter = False      # FlyWire Ctrl+S: colour visible segments by supervoxel
         self._mesh_missing: set[str] = set()
+        self._flip_parts = None
         self._region_fut = None
         self.source = Source(self.dataset, cache_dir)
         self._voxel_nm = self.source.voxel_nm
@@ -433,7 +434,8 @@ class SimulatorRenderer:
             self._adopt_delay = int(np.random.default_rng(seed).integers(0, 5))
 
         rid = self._first_segment(st)
-        if rid is not None and not self._renderer.has_mesh(rid) and not self._is_local(rid):
+        if (rid is not None and not self._renderer.has_mesh(rid) and not self._is_local(rid)
+                and self._flip_part(rid) is None):
             v = vn = f = None
             if pf is not None and pf.get("mesh_fut") is not None:
                 try:
@@ -525,6 +527,17 @@ class SimulatorRenderer:
 
     def _is_local(self, rid) -> bool:
         return self.edits is not None and self.edits.is_local(int(rid))
+
+    def _flip_part(self, rid) -> list[int] | None:
+        """Level-2 nodes to draw a segment a partial flip cuts (em.load_flip_parts),
+        or None for every other segment."""
+        if not self.dataset.flip_table:
+            return None
+        if self._flip_parts is None:
+            from .em import load_flip_parts
+
+            self._flip_parts = load_flip_parts(self.dataset.flip_table)
+        return self._flip_parts.get(str(rid))
 
     def _mesh_ids(self, segment_ids) -> list[str]:
         """The meshes that draw these segments. A local merge of whole roots
@@ -1099,6 +1112,11 @@ class SimulatorRenderer:
                 # Fragments have one resolution, so a piece is fetched once, final.
                 if parts["l2"]:
                     lod = 0
+            elif spec is None and self._flip_part(rid) is not None:
+                # A segment the flip cuts: only its level-2 nodes inside the
+                # flipped region, so 3D agrees with the truncated 2D drawing.
+                parts = {"roots": [], "l2": self._flip_part(rid)}
+                lod = 0
             try:
                 if spec is not None:
                     fut = spec
