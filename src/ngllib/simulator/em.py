@@ -546,6 +546,35 @@ def worker_mesh(source: Source, root_id: str, lod: int = 0):
     return (v, *_normals_and_faces(v, f))
 
 
+def worker_mesh_file(path: str):
+    """A prebuilt mesh (.npz: vertices, faces, optional normals) as
+    (vertices_nm f4, normals f4, faces i4), like worker_mesh."""
+    with np.load(path) as z:
+        v = np.asarray(z["vertices"], dtype="f4")
+        f = np.asarray(z["faces"], dtype="i4")
+        if "normals" in z:
+            return v, np.asarray(z["normals"], dtype="f4"), f
+    return (v, *_normals_and_faces(v, f))
+
+
+def subtract_near(v, f, points, radius_nm: float):
+    """Drop faces of mesh (v, f) whose centroid lies within radius_nm of any
+    point -- removing a level-2 atom's surface (its fragment vertices) from a
+    static mesh that still contains it. Unreferenced vertices are dropped."""
+    from scipy.spatial import cKDTree
+
+    v = np.asarray(v, dtype="f4"); f = np.asarray(f, dtype="i4")
+    if len(points) == 0 or len(f) == 0:
+        return v, f
+    cen = v[f].mean(axis=1)
+    d, _ = cKDTree(np.asarray(points, dtype="f4")).query(cen, distance_upper_bound=radius_nm)
+    keep = ~np.isfinite(d)
+    f = f[keep]
+    used = np.unique(f)
+    remap = np.full(len(v), -1, dtype="i4"); remap[used] = np.arange(len(used), dtype="i4")
+    return v[used], remap[f]
+
+
 _WORKER_FRAGMENTS: dict = {}
 
 

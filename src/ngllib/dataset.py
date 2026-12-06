@@ -240,6 +240,10 @@ class DatasetSpec:
     # a flip draws: m630 skips single-level-2 pieces) -- typically the graphene
     # source, which meshes any root. Defaults to seg_url when mesh_url is set.
     mesh_fallback_url: str | None = None
+    # Prebuilt meshes for segments a flip redraws (<segment id>.npz with
+    # vertices / normals / faces, from scripts/assemble_flip_meshes.py): loaded
+    # in one read instead of assembling level-2 fragments at runtime.
+    flip_mesh_dir: str | None = None
 
     @classmethod
     def from_state(cls, viewer_state: dict[str, Any], *, image_layer=None,

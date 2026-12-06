@@ -65,6 +65,7 @@ from .em import (
     worker_em_plane,
     worker_ids,
     worker_mesh,
+    worker_mesh_file,
     worker_mesh_parts,
     worker_pane_parts,
     worker_region_svs,
@@ -233,7 +234,7 @@ class SimulatorRenderer:
         import dataclasses
         # A flip re-labels the same volume; parity is about the base data.
         if dataclasses.replace(self.dataset, flip_seg_url=None, flip_table=None,
-                               mesh_fallback_url=None) != CALIBRATED_DATASET:
+                               mesh_fallback_url=None, flip_mesh_dir=None) != CALIBRATED_DATASET:
             warnings.warn(
                 f"SimulatorRenderer: dataset {self.dataset} is not the one the parity "
                 f"constants were fitted on ({CALIBRATED_DATASET}); it will render, but "
@@ -439,7 +440,7 @@ class SimulatorRenderer:
 
         rid = self._first_segment(st)
         if (rid is not None and not self._renderer.has_mesh(rid) and not self._is_local(rid)
-                and self._flip_part(rid) is None):
+                and self._flip_part(rid) is None and self._flip_mesh_path(rid) is None):
             v = vn = f = None
             if pf is not None and pf.get("mesh_fut") is not None:
                 try:
@@ -531,6 +532,14 @@ class SimulatorRenderer:
 
     def _is_local(self, rid) -> bool:
         return self.edits is not None and self.edits.is_local(int(rid))
+
+    def _flip_mesh_path(self, rid) -> str | None:
+        """Prebuilt mesh file for a segment the flip redraws, if any."""
+        d = self.dataset.flip_mesh_dir
+        if not d:
+            return None
+        p = os.path.join(d, f"{rid}.npz")
+        return p if os.path.exists(p) else None
 
     def _flip_part(self, rid) -> list[int] | None:
         """Level-2 nodes to draw a segment a partial flip cuts (em.load_flip_parts),
@@ -1105,7 +1114,7 @@ class SimulatorRenderer:
             # flight (or done) for this segment at the level we want.
             spec = (self._spec_futs.pop(rid, None)
                     if lod == self.MESH_COARSE_LOD else None)
-            parts = None
+            parts = mesh_file = None
             if spec is None and self._is_local(rid):
                 parts = self.edits.mesh_parts(int(rid))
                 if not parts["roots"] and not parts["l2"]:
@@ -1116,6 +1125,9 @@ class SimulatorRenderer:
                 # Fragments have one resolution, so a piece is fetched once, final.
                 if parts["l2"]:
                     lod = 0
+            elif spec is None and self._flip_mesh_path(rid) is not None:
+                mesh_file = self._flip_mesh_path(rid)   # prebuilt: one read, final
+                lod = 0
             elif spec is None and self._flip_part(rid) is not None:
                 # A segment the flip cuts: only its level-2 nodes inside the
                 # flipped region, so 3D agrees with the truncated 2D drawing.
@@ -1124,6 +1136,8 @@ class SimulatorRenderer:
             try:
                 if spec is not None:
                     fut = spec
+                elif mesh_file is not None:
+                    fut = self._mesh_pool().submit(worker_mesh_file, mesh_file)
                 elif parts is not None:
                     fut = self._mesh_pool().submit(worker_mesh_parts, self.source,
                                                    parts["roots"], parts["l2"], lod)

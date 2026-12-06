@@ -145,3 +145,25 @@ def test_pairs_only_table_drives_labels(tmp_path):
     t._seg_vol = lambda target, which="seg": vols[which]
     assert t.segment_at(np.array([0.0, 0.0, 0.0])) == X              # A part keeps X
     assert t.segment_at(np.array([3 * 16 + 1, 0.0, 0.0])) == B_OLD   # B atom detached
+
+
+# ---- prebuilt flip meshes -------------------------------------------------
+
+def test_subtract_near_drops_faces_on_the_atom_and_reindexes():
+    from ngllib.simulator.em import subtract_near
+    # two triangles: one near the origin (the atom), one far away
+    v = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0],
+                  [1000, 0, 0], [1010, 0, 0], [1000, 10, 0]], np.float32)
+    f = np.array([[0, 1, 2], [3, 4, 5]], np.int32)
+    v2, f2 = subtract_near(v, f, np.array([[3, 3, 0]], np.float32), radius_nm=50)
+    assert f2.tolist() == [[0, 1, 2]] and np.allclose(v2[:, 0], [1000, 1010, 1000])
+
+
+def test_worker_mesh_file_roundtrip(tmp_path):
+    from ngllib.simulator.em import worker_mesh_file
+    v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+    f = np.array([[0, 1, 2]], np.int32)
+    p = tmp_path / "7.npz"
+    np.savez(p, vertices=v, faces=f)
+    v2, n2, f2 = worker_mesh_file(str(p))
+    assert np.allclose(v2, v) and f2.tolist() == [[0, 1, 2]] and n2.shape == v.shape
