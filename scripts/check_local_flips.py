@@ -1,0 +1,123 @@
+"""Check a LOCAL-flip pilot through the simulator (GPU node).
+
+Error state = the pilot table (atom rules + level-2 meshes); fixed state =
+plain m783 (no flip). Per pilot site:
+  targeted  some edit point reads the small atom's v783 label when fixed and
+            its error-state label (drawn_as) when flipped;
+  local     in a window around the site, every pixel whose label differs
+            between the two states belongs to a pilot atom rule (nothing else
+            changes); reported as the share of differing pixels explained;
+  meshes    segments under the edit points have a mesh in both states.
+Renders zoomed before/after rows for the first --render sites.
+
+    PYTHONPATH=<ngllib>/src python scripts/check_local_flips.py --pilot <dir> --out-dir <dir>
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+
+import numpy as np
+
+from ngllib import Environment
+from ngllib.dataset import DatasetSpec
+from ngllib.simulator import SimulatorRenderer
+from ngllib.simulator.em import load_flip_pairs
+
+EM = "precomputed://https://bossdb-open-data.s3.amazonaws.com/flywire/fafbv14"
+M783, M630 = "precomputed://gs://flywire_v141_m783", "precomputed://gs://flywire_v141_m630"
+GRAPHENE = "graphene://https://prod.flywire-daf.com/segmentation/1.0/flywire_public"
+VOX = (4.0, 4.0, 40.0)
+
+
+def make(table):
+    ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, mesh_fallback_url=GRAPHENE,
+                     flip_seg_url=M630 if table else None, flip_table=table)
+    r = SimulatorRenderer(dataset=ds, left_pane=True, right_pane=True, not_selected_alpha=0.3)
+    return Environment(backend=r, orientation="euler"), r
+
+
+def main():
+    import pandas as pd
+    from PIL import Image, ImageDraw, ImageFont
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pilot", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--render", type=int, default=10)
+    ap.add_argument("--half-um", type=float, default=3.0)
+    args = ap.parse_args()
+    os.makedirs(args.out_dir, exist_ok=True)
+    table = os.path.join(args.pilot, "pilot.npz")
+    pairs = load_flip_pairs(table)
+    rule_pat = {(new, out) for (old, new), out in pairs.items()}       # (fixed label, error label)
+    sites = pd.read_parquet(os.path.join(args.pilot, "pilot_sites.parquet"))
+    err_env, err_r = make(table)
+    fix_env, fix_r = make(None)
+    font = ImageFont.load_default(size=15)
+
+    rows, imgs = [], []
+    for i, s in enumerate(sites.itertuples()):
+        pts = np.array(json.loads(s.points_nm), float)
+        ctr = pts.mean(0)
+        em_e, em_f = err_r._pick_em_tiles(), fix_r._pick_em_tiles()
+        pe = [em_e.segment_at(p, 0.0) for p in pts]
+        pf = [em_f.segment_at(p, 0.0) for p in pts]
+        targeted = any(f == s.atom_new and e == s.drawn_as for e, f in zip(pe, pf))
+        # locality: label differences in a window at the site's median section
+        half = args.half_um * 1000
+        lo = ((ctr[:2] - half) / 16).astype(int); n = int(2 * half / 16); z = int(round(np.median(pts[:, 2]) / 40))
+        sl = np.s_[lo[0]:lo[0] + n, lo[1]:lo[1] + n, z:z + 1]
+        le, _ = em_e._labels(0.0, sl)
+        lf, _ = em_f._labels(0.0, sl)
+        le, lf = le.reshape(-1), lf.reshape(-1)
+        diff = le != lf
+        if diff.any():
+            explained = float(np.mean([(a, b) in rule_pat
+                                       for a, b in zip(lf[diff].tolist(), le[diff].tolist())]))
+        else:
+            explained = float("nan")
+        rec = {"site_id": int(s.site_id), "kind": s.kind, "unit_ops": int(s.unit_ops), "targeted": bool(targeted),
+               "diff_px": int(diff.sum()), "diff_explained": explained}
+        if i < args.render:
+            tiles = []
+            for env, r, picks, label in ((err_env, err_r, pe, "ERROR (local flip)"), (fix_env, fix_r, pf, "FIXED (m783)")):
+                segs = [str(x) for x in dict.fromkeys(p for p in picks if p)]
+                state = {"position": (ctr / np.asarray(VOX)).tolist(), "crossSectionScale": 0.6,
+                         "projectionScale": 9000.0, "projectionOrientation": [0, 0, 0, 1], "segments": segs}
+                env.reset(options={"state": state})
+                rec[f"mesh_{label.split()[0].lower()}"] = all(r._renderer.has_mesh(x) for x in segs)
+                _, img = r.observe()
+                im = Image.fromarray(np.asarray(img)[..., :3])
+                d = ImageDraw.Draw(im)
+                d.rectangle([0, 0, im.width, 22], fill=(245, 245, 245))
+                d.text((6, 3), f"{label} - {s.kind} site {s.site_id}, unit edits {s.unit_ops}, "
+                               f"{len(segs)} segment(s) under the edit points", fill=(30, 30, 30), font=font)
+                tiles.append(im)
+            row = Image.new("RGB", (tiles[0].width * 2 + 8, tiles[0].height), (255, 255, 255))
+            row.paste(tiles[0], (0, 0)); row.paste(tiles[1], (tiles[0].width + 8, 0))
+            imgs.append(row)
+        rows.append(rec)
+        print(json.dumps(rec), flush=True)
+
+    df = pd.DataFrame(rows)
+    summary = {"sites": len(df), "targeted": int(df["targeted"].sum()),
+               "windows_with_change": int((df["diff_px"] > 0).sum()),
+               "diff_explained_median": float(df["diff_explained"].median()),
+               "diff_explained_min": float(df["diff_explained"].min()),
+               "meshes_ok_rendered": int(sum(r.get("mesh_error", False) and r.get("mesh_fixed", False) for r in rows))}
+    print("SUMMARY", json.dumps(summary), flush=True)
+    if imgs:
+        m = Image.new("RGB", (imgs[0].width, sum(x.height for x in imgs) + 8 * (len(imgs) - 1)), (255, 255, 255))
+        y = 0
+        for x in imgs:
+            m.paste(x, (0, y)); y += x.height + 8
+        m.save(os.path.join(args.out_dir, "local_flips.png"))
+    json.dump({"summary": summary, "rows": rows}, open(os.path.join(args.out_dir, "local_flips.json"), "w"), indent=1)
+    err_env.close(); fix_env.close()
+
+
+if __name__ == "__main__":
+    main()
