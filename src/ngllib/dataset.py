@@ -236,6 +236,11 @@ class DatasetSpec:
     # simulator.em.compose_flip.
     flip_seg_url: str | None = None
     flip_table: str | None = None
+    # Supervoxel-keyed flips (any edit time, no older snapshot needed): the
+    # SUPERVOXEL layer of the same volume (FlyWire: the public watershed under
+    # the graphene source). Supervoxels the table's sidecar lists are drawn
+    # with their recorded pre-edit label. See simulator.em.compose_svs.
+    flip_sv_url: str | None = None
     # Meshes for segments no static export has (e.g. tiny historical fragments
     # a flip draws: m630 skips single-level-2 pieces) -- typically the graphene
     # source, which meshes any root. Defaults to seg_url when mesh_url is set.

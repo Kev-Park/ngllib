@@ -233,7 +233,7 @@ class SimulatorRenderer:
         self.dataset = dataset or DatasetSpec.from_state(self._base_state)
         import dataclasses
         # A flip re-labels the same volume; parity is about the base data.
-        if dataclasses.replace(self.dataset, flip_seg_url=None, flip_table=None,
+        if dataclasses.replace(self.dataset, flip_seg_url=None, flip_table=None, flip_sv_url=None,
                                mesh_fallback_url=None, flip_mesh_dir=None) != CALIBRATED_DATASET:
             warnings.warn(
                 f"SimulatorRenderer: dataset {self.dataset} is not the one the parity "

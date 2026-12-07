@@ -59,6 +59,45 @@ def compose_pairs(new, old, pairs: dict[tuple[int, int], int]):
     return out_u[inv.reshape(-1)].reshape(new.shape)
 
 
+def flip_sv_dir(table_path: str) -> str:
+    """Sidecar directory of a flip table's supervoxel rules: <stem>_sv/."""
+    return os.path.splitext(table_path)[0] + "_sv"
+
+
+def load_flip_svs(table_path: str):
+    """Supervoxel rules (ids, new, out) or None: sorted `ids.npy`, with per
+    supervoxel the v783 segment it must lie in (`new.npy`) and the label it is
+    drawn with (`out.npy`). Memory-mapped -- a whole-history table is ~10^8
+    supervoxels, shared through the page cache by every process on a node
+    instead of copied into each."""
+    d = flip_sv_dir(table_path)
+    if not os.path.isdir(d):
+        return None
+    load = lambda k: np.load(os.path.join(d, f"{k}.npy"), mmap_mode="r")
+    return load("ids"), load("new"), load("out")
+
+
+def compose_svs(new, sv, svs):
+    """Labels with every listed supervoxel drawn as its recorded label.
+
+    A recorded edit moved a set of supervoxels between objects; drawing that
+    set with its pre-edit label shows the error and nothing else, at ANY edit
+    time -- the rest of the world stays at `new`. A rule fires only where the
+    pixel's `new` label is the one recorded for the supervoxel: always true at
+    the finest mip, while at coarser mips (supervoxel and segment layers were
+    downsampled independently) it keeps a neighbour's pixel from taking the
+    rule (the same guard as compose_flip's `allow`)."""
+    new = np.asarray(new); sv = np.asarray(sv)
+    ids, want, out = svs
+    if not len(ids):
+        return new
+    pairs, inv = np.unique(np.stack([sv.reshape(-1), new.reshape(-1)], 1), axis=0, return_inverse=True)
+    i = np.minimum(np.searchsorted(ids, pairs[:, 0]), len(ids) - 1)
+    hit = (np.asarray(ids[i]) == pairs[:, 0]) & (np.asarray(want[i]) == pairs[:, 1])
+    lab = np.where(hit, np.asarray(out[i]), pairs[:, 1]).astype(new.dtype)
+    return lab[inv.reshape(-1)].reshape(new.shape)
+
+
 def load_flip_parts(path: str) -> dict[str, list[int]]:
     """Old segments a PARTIAL flip cuts -> the level-2 nodes drawn of them.
 
@@ -200,18 +239,34 @@ class EMTiles:
                 mip = i
             else:
                 break
+        if which == "sv":
+            return self._sv_vol(scales[mip])
         if (which, mip) not in self._vols:
             url = self.dataset.seg_url if which == "seg" else self.dataset.flip_seg_url
             self._vols[(which, mip)] = self._open(url, agglomerate=False, mip=mip)
         return self._vols[(which, mip)]
 
+    def _sv_vol(self, res_nm: float):
+        """Supervoxel layer at the SAME resolution as the segment mip (its scale
+        list is its own, so mips are matched by resolution, not index)."""
+        if ("sv", res_nm) not in self._vols:
+            if "sv_base" not in self._vols:
+                self._vols["sv_base"] = self._open(self.dataset.flip_sv_url, agglomerate=False)
+            base = self._vols["sv_base"]
+            match = [i for i, s in enumerate(base.info["scales"]) if s["resolution"][0] == res_nm]
+            if not match:
+                raise ValueError(f"supervoxel layer has no {res_nm} nm scale")
+            self._vols[("sv", res_nm)] = self._open(self.dataset.flip_sv_url, agglomerate=False, mip=match[0])
+        return self._vols[("sv", res_nm)]
+
     def _flip(self):
-        """(flip, allow, pairs) for this dataset, or None when it has no flip."""
-        if not (self.dataset.flip_seg_url and self.dataset.flip_table):
+        """(flip, allow, pairs, svs) for this dataset, or None when it has no flip."""
+        ds_ = self.dataset
+        if not (ds_.flip_table and (ds_.flip_seg_url or ds_.flip_sv_url)):
             return None
         if "flip_table" not in self._vols:
-            self._vols["flip_table"] = (*load_flip_table(self.dataset.flip_table),
-                                        load_flip_pairs(self.dataset.flip_table))
+            self._vols["flip_table"] = (*load_flip_table(ds_.flip_table), load_flip_pairs(ds_.flip_table),
+                                        load_flip_svs(ds_.flip_table) if ds_.flip_sv_url else None)
         return self._vols["flip_table"]
 
     def _read(self, vol, sl):
@@ -225,15 +280,20 @@ class EMTiles:
         lab = self._read(vol, sl)
         fl = self._flip()
         if fl is not None:
-            old = self._read(self._seg_vol(target_res_nm, "flip"), sl)
             new = lab
-            if len(fl[0]):
-                lab = compose_flip(new, old, fl[0], fl[1], exact=vol.mip == 0)
-            if fl[2]:
-                # Atoms key on BOTH labels, so they are evaluated on the raw
-                # snapshots and override the whole-segment rule.
-                atom = compose_pairs(new, old, fl[2])
-                lab = np.where(atom != new, atom, lab)
+            if self.dataset.flip_seg_url and (len(fl[0]) or fl[2]):
+                old = self._read(self._seg_vol(target_res_nm, "flip"), sl)
+                if len(fl[0]):
+                    lab = compose_flip(new, old, fl[0], fl[1], exact=vol.mip == 0)
+                if fl[2]:
+                    # Atoms key on BOTH labels, so they are evaluated on the raw
+                    # snapshots and override the whole-segment rule.
+                    atom = compose_pairs(new, old, fl[2])
+                    lab = np.where(atom != new, atom, lab)
+            if fl[3] is not None:
+                sv = self._read(self._seg_vol(target_res_nm, "sv"), sl)
+                drawn = compose_svs(new, sv, fl[3])
+                lab = np.where(drawn != new, drawn, lab)
         return lab, vol
 
     def _label_cutout(self, pos_nm, extent_x_nm, extent_y_nm, out_px):

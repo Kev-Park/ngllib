@@ -167,3 +167,63 @@ def test_worker_mesh_file_roundtrip(tmp_path):
     np.savez(p, vertices=v, faces=f)
     v2, n2, f2 = worker_mesh_file(str(p))
     assert np.allclose(v2, v) and f2.tolist() == [[0, 1, 2]] and n2.shape == v.shape
+
+
+# ---- supervoxel-keyed flips (any edit time) --------------------------------
+
+SV1, SV2, SV3, SV4 = 11, 12, 13, 14       # X = sv 11+12+13 at v783; 14 belongs to neuron 7
+
+
+def _write_svs(table, ids, new, out):
+    from ngllib.simulator.em import flip_sv_dir
+    d = flip_sv_dir(str(table))
+    import os
+    os.makedirs(d, exist_ok=True)
+    for k, v in (("ids", ids), ("new", new), ("out", out)):
+        np.save(os.path.join(d, f"{k}.npy"), np.asarray(v, np.uint64))
+
+
+def test_compose_svs_redraws_only_listed_supervoxels_in_their_recorded_segment():
+    from ngllib.simulator.em import compose_svs
+    new = np.array([X, X, X, 7], np.uint64)
+    sv = np.array([SV1, SV2, SV3, SV4], np.uint64)
+    rules = (np.array([SV2, SV3], np.uint64), np.array([X, X], np.uint64), np.array([B_OLD, B_OLD], np.uint64))
+    assert compose_svs(new, sv, rules).tolist() == [X, B_OLD, B_OLD, 7]
+
+
+def test_compose_svs_coarse_guard_keeps_neighbour_pixels():
+    from ngllib.simulator.em import compose_svs
+    # coarse mip: a pixel of neuron 7 carries sv 12 (independent downsampling)
+    new = np.array([X, 7], np.uint64)
+    sv = np.array([SV2, SV2], np.uint64)
+    rules = (np.array([SV2], np.uint64), np.array([X], np.uint64), np.array([B_OLD], np.uint64))
+    assert compose_svs(new, sv, rules).tolist() == [B_OLD, 7]
+
+
+def test_sv_table_drives_labels_without_an_older_snapshot(tmp_path):
+    from ngllib.simulator.em import load_flip_svs
+    p = tmp_path / "svflip.npz"
+    np.savez(p, flip=np.zeros(0, np.uint64), allow=np.zeros(0, np.uint64))
+    _write_svs(p, [SV2], [X], [B_OLD])
+    assert isinstance(load_flip_svs(str(p))[0], np.memmap)
+    ds = DatasetSpec(em_url="precomputed://em", seg_url="precomputed://new", voxel_nm=(4.0, 4.0, 40.0),
+                     flip_sv_url="precomputed://ws", flip_table=str(p))
+    t = EMTiles(Source(ds))
+    new = np.full((4, 4, 1), X, np.uint64)
+    sv = np.full((4, 4, 1), SV1, np.uint64); sv[2:, :, :] = SV2
+
+    def vols(target, which="seg"):
+        assert which in ("seg", "sv"), "no older snapshot is read in supervoxel mode"
+        return {"seg": _Vol(new), "sv": _Vol(sv)}[which]
+    t._seg_vol = vols
+    assert t.segment_at(np.array([0.0, 0.0, 0.0])) == X
+    assert t.segment_at(np.array([3 * 16 + 1, 0.0, 0.0])) == B_OLD
+
+
+def test_sv_rules_ignored_without_sv_url(tmp_path):
+    p = tmp_path / "svflip.npz"
+    np.savez(p, flip=np.zeros(0, np.uint64), allow=np.zeros(0, np.uint64))
+    _write_svs(p, [SV2], [X], [B_OLD])
+    ds = DatasetSpec(em_url="precomputed://em", seg_url="precomputed://new", voxel_nm=(4.0, 4.0, 40.0),
+                     flip_seg_url="precomputed://old", flip_table=str(p))
+    assert EMTiles(Source(ds))._flip()[3] is None
