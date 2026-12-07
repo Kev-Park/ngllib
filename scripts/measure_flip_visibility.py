@@ -1,0 +1,115 @@
+"""Per-site 2D visibility of local flips at TRAINING observation resolution.
+
+At crossSectionScale 1 the 2D pane spans CSS_PANE x 4 nm (~3.6 um) and the
+policy sees it at 224 px: one observation pixel ~ 16 nm = the segmentation
+base resolution, one DINO patch (14 px) ~ 225 nm. So pixel counts at 16 nm are
+observation pixels at the default zoom.
+
+Per site, over a pane-sized window centred on the site and the sections
+spanning its edit points +/- --z-pad, comparing the flipped table vs m783:
+  own_px_max   the site's OWN changed pixels (fixed label atom_new drawn as
+               drawn_as) on its best section -- what an agent sees at most;
+  own_px_med   median over the sections where it shows at all;
+  own_sections how many sections show it;
+  other_px_max changed pixels of OTHER sites in the same window (crowding).
+The gate's diff_px also counted the other sites' pixels; this does not.
+
+    PYTHONPATH=<ngllib>/src python scripts/measure_flip_visibility.py --table <phase>_gated.npz \
+        --sites local_sites.parquet --gate gate_<phase>.parquet --phase eval --out vis_<phase>.parquet
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pandas as pd
+
+from ngllib.dataset import DatasetSpec
+from ngllib.simulator.em import EMTiles, Source
+from ngllib.simulator.pane2d import pane_extents_nm
+
+EM = "precomputed://https://bossdb-open-data.s3.amazonaws.com/flywire/fafbv14"
+M783, M630 = "precomputed://gs://flywire_v141_m783", "precomputed://gs://flywire_v141_m630"
+VOX = (4.0, 4.0, 40.0)
+SEG_NM = 16.0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--table", required=True)
+    ap.add_argument("--sites", required=True)
+    ap.add_argument("--gate", required=True)
+    ap.add_argument("--phase", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--xs", type=float, default=1.0, help="crossSectionScale of the window")
+    ap.add_argument("--z-pad", type=int, default=10, help="sections beyond the edit points' z range")
+    ap.add_argument("--workers", type=int, default=32)
+    ap.add_argument("--limit", type=int, default=0)
+    args = ap.parse_args()
+
+    sites = pd.read_parquet(args.sites)
+    gate = pd.read_parquet(args.gate)
+    ok = set(gate.loc[gate["passes"].astype(bool), "site_id"])
+    sites = sites[sites[f"in_{args.phase}"].astype(bool) & sites["site_id"].isin(ok)]
+    if args.limit:
+        sites = sites.sample(n=min(args.limit, len(sites)), random_state=0)
+    ext = pane_extents_nm(args.xs)
+    nx, ny = int(ext[0] / SEG_NM), int(ext[1] / SEG_NM)
+    flip_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_seg_url=M630, flip_table=args.table)
+    plain_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX)
+    local = threading.local()
+
+    def tiles():
+        if not hasattr(local, "t"):
+            local.t = (EMTiles(Source(flip_ds)), EMTiles(Source(plain_ds)))
+        return local.t
+
+    def one(s) -> dict:
+        rec = {"site_id": int(s.site_id)}
+        try:
+            em_e, em_f = tiles()
+            pts = np.array(json.loads(s.points_nm), float).reshape(-1, 3)
+            ctr = pts.mean(0)
+            lo = (ctr[:2] / SEG_NM - [nx / 2, ny / 2]).astype(int)
+            z0 = int(np.floor(pts[:, 2].min() / 40)) - args.z_pad
+            z1 = int(np.ceil(pts[:, 2].max() / 40)) + args.z_pad + 1
+            sl = np.s_[lo[0]:lo[0] + nx, lo[1]:lo[1] + ny, z0:z1]
+            le = np.asarray(em_e._labels(0.0, sl)[0]).reshape(nx, ny, z1 - z0)
+            lf = np.asarray(em_f._labels(0.0, sl)[0]).reshape(nx, ny, z1 - z0)
+            diff = le != lf
+            own = diff & (lf == s.atom_new) & (le == s.drawn_as)
+            per = own.sum((0, 1))
+            oper = (diff & ~own).sum((0, 1))
+            shown = per[per > 0]
+            rec.update(own_px_max=int(per.max()), own_px_med=float(np.median(shown)) if len(shown) else 0.0,
+                       own_sections=int(len(shown)), n_sections=int(len(per)), other_px_max=int(oper.max()))
+        except Exception as e:  # noqa: BLE001 — one unreadable window must not stop the rest
+            rec["error"] = str(e)[:100]
+        return rec
+
+    print(f"[vis] {args.phase}: {len(sites)} gated sites; window {nx}x{ny} px @16nm (xs {args.xs}), "
+          f"z pad {args.z_pad}", flush=True)
+    rows, t0 = [], time.time()
+    with ThreadPoolExecutor(args.workers) as ex:
+        for i, r in enumerate(ex.map(one, list(sites.itertuples()))):
+            rows.append(r)
+            if (i + 1) % 2000 == 0:
+                print(f"[vis] {i + 1}/{len(sites)} ({time.time() - t0:.0f}s)", flush=True)
+    v = pd.DataFrame(rows)
+    if "error" not in v:
+        v["error"] = None
+    v.to_parquet(args.out, index=False)
+    good = v[v["error"].isna()]
+    q = good["own_px_max"].quantile([.1, .25, .5, .75, .9]).round().astype(int).tolist()
+    print(f"VIS {args.phase}: {len(good)}/{len(v)} measured; own_px_max p10/25/50/75/90 = {q}; "
+          f">=49 {np.mean(good['own_px_max'] >= 49):.0%}  >=196 {np.mean(good['own_px_max'] >= 196):.0%}  "
+          f"zero {np.mean(good['own_px_max'] == 0):.0%}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
