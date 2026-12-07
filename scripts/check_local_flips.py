@@ -33,9 +33,10 @@ GRAPHENE = "graphene://https://prod.flywire-daf.com/segmentation/1.0/flywire_pub
 VOX = (4.0, 4.0, 40.0)
 
 
-def make(table, mesh_dir=None):
+def make(table, mesh_dir=None, sv_url=None):
     ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, mesh_fallback_url=GRAPHENE,
-                     flip_seg_url=M630 if table else None, flip_table=table,
+                     flip_seg_url=M630 if table and not sv_url else None,
+                     flip_sv_url=sv_url if table else None, flip_table=table,
                      flip_mesh_dir=mesh_dir if table else None)
     r = SimulatorRenderer(dataset=ds, left_pane=True, right_pane=True, not_selected_alpha=0.3)
     return Environment(backend=r, orientation="euler"), r
@@ -71,18 +72,26 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--render", type=int, default=10)
     ap.add_argument("--half-um", type=float, default=3.0)
+    ap.add_argument("--sv-url", default=None, help="supervoxel-keyed table: the supervoxel layer")
+    ap.add_argument("--xs", type=float, default=0.6, help="crossSectionScale of the rendered tiles "
+                    "(1.0 = the training default zoom)")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     table = args.table or os.path.join(args.pilot, "pilot.npz")
-    pairs = load_flip_pairs(table)
-    rule_pat = {(new, out) for (old, new), out in pairs.items()}       # (fixed label, error label)
+    if args.sv_url:
+        from ngllib.simulator.em import load_flip_svs
+        _, new_, out_ = load_flip_svs(table)
+        rule_pat = set(zip(np.asarray(new_).tolist(), np.asarray(out_).tolist()))
+    else:
+        pairs = load_flip_pairs(table)
+        rule_pat = {(new, out) for (old, new), out in pairs.items()}   # (fixed label, error label)
     sites = pd.read_parquet(args.sites or os.path.join(args.pilot, "pilot_sites.parquet"))
     if args.phase:
         sites = sites[sites[f"in_{args.phase}"].astype(bool)]
     if args.max_sites:
         sites = sites.sample(min(args.max_sites, len(sites)), random_state=0)
     parts = load_flip_parts(table)
-    err_env, err_r = make(table, args.mesh_dir)
+    err_env, err_r = make(table, args.mesh_dir, args.sv_url)
     fix_env, fix_r = make(None)
     font = ImageFont.load_default(size=15)
 
@@ -107,7 +116,7 @@ def main():
                                        for a, b in zip(lf[diff].tolist(), le[diff].tolist())]))
         else:
             explained = float("nan")
-        rec = {"site_id": int(s.site_id), "kind": s.kind, "unit_ops": int(s.unit_ops), "targeted": bool(targeted),
+        rec = {"site_id": int(s.site_id), "kind": s.kind, "unit_ops": int(getattr(s, "unit_ops", -1)), "targeted": bool(targeted),
                "diff_px": int(diff.sum()), "diff_explained": explained}
         # 3D/2D agreement of the segment the error is drawn as (error state),
         # against the same test on the fixed state's segment at that point.
@@ -132,7 +141,7 @@ def main():
             tiles = []
             for env, r, picks, label in ((err_env, err_r, pe, "ERROR (local flip)"), (fix_env, fix_r, pf, "FIXED (m783)")):
                 segs = [str(x) for x in dict.fromkeys(p for p in picks if p)]
-                state = {"position": (ctr / np.asarray(VOX)).tolist(), "crossSectionScale": 0.6,
+                state = {"position": (ctr / np.asarray(VOX)).tolist(), "crossSectionScale": args.xs,
                          "projectionScale": 2500.0, "projectionOrientation": [0, 0, 0, 1], "segments": segs}
                 env.reset(options={"state": state})
                 rec[f"mesh_{label.split()[0].lower()}"] = all(r._renderer.has_mesh(x) for x in segs)
@@ -140,7 +149,9 @@ def main():
                 im = Image.fromarray(np.asarray(img)[..., :3])
                 d = ImageDraw.Draw(im)
                 d.rectangle([0, 0, im.width, 22], fill=(245, 245, 245))
-                d.text((6, 3), f"{label} - {s.kind} site {s.site_id}, unit edits {s.unit_ops}, "
+                d.text((6, 3), f"{label} - {s.kind} site {s.site_id}, " + (
+                               f"edited {pd.Timestamp(int(s.t_ms), unit='ms').date()}, " if hasattr(s, "t_ms")
+                               else f"unit edits {s.unit_ops}, ") +
                                f"{len(segs)} segment(s) under the edit points", fill=(30, 30, 30), font=font)
                 tiles.append(im)
             row = Image.new("RGB", (tiles[0].width * 2 + 8, tiles[0].height), (255, 255, 255))
