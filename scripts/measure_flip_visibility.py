@@ -132,7 +132,10 @@ def main():
                 # every changed pixel of the window is some rule's (fixed, drawn) pair
                 v = np.floor(pts / [SEG_NM, SEG_NM, 40.0]).astype(int) - [lo[0], lo[1], z0]
                 inside = np.all((v >= 0) & (v < [nx, ny, z1 - z0]), axis=1)
-                rec["targeted"] = bool(any(own[tuple(q)] for q in v[inside]))
+                # points outside the pane window (spread-out edits): the gate's own point query
+                rec["targeted"] = bool(any(own[tuple(q)] for q in v[inside]) or any(
+                    em_f.segment_at(p, 0.0) == s.atom_new and em_e.segment_at(p, 0.0) == s.drawn_as
+                    for p in pts[~inside]))
                 rec["diff_px"] = int(diff.sum())
                 if diff.any():
                     pairs = np.unique(np.stack([lf[diff], le[diff]], 1), axis=0, return_counts=True)
