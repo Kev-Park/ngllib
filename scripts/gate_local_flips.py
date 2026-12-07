@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from ngllib.dataset import DatasetSpec
-from ngllib.simulator.em import EMTiles, Source, load_flip_pairs
+from ngllib.simulator.em import EMTiles, Source, load_flip_pairs, load_flip_svs
 
 EM = "precomputed://https://bossdb-open-data.s3.amazonaws.com/flywire/fafbv14"
 M783, M630 = "precomputed://gs://flywire_v141_m783", "precomputed://gs://flywire_v141_m630"
@@ -42,13 +42,19 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--half-um", type=float, default=3.0)
     ap.add_argument("--workers", type=int, default=32)
+    ap.add_argument("--sv-url", help="supervoxel-keyed table (scripts/build_sv_bank.py): the supervoxel layer")
     args = ap.parse_args()
 
     sites = pd.read_parquet(args.sites)
     sites = sites[sites[f"in_{args.phase}"].astype(bool)]
-    pairs = load_flip_pairs(args.table)
-    rule_pat = {(new, out) for (old, new), out in pairs.items()}
-    flip_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_seg_url=M630, flip_table=args.table)
+    if args.sv_url:
+        _, new_, out_ = load_flip_svs(args.table)
+        rule_pat = set(zip(np.asarray(new_).tolist(), np.asarray(out_).tolist()))
+        flip_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_sv_url=args.sv_url, flip_table=args.table)
+    else:
+        pairs = load_flip_pairs(args.table)
+        rule_pat = {(new, out) for (old, new), out in pairs.items()}
+        flip_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_seg_url=M630, flip_table=args.table)
     plain_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX)
     local = threading.local()
 

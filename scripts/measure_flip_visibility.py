@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--which", choices=["pass", "fail", "all"], default="pass", help="gate verdicts measured")
+    ap.add_argument("--sv-url", help="supervoxel-keyed table (scripts/build_sv_bank.py): the supervoxel layer")
     ap.add_argument("--shard", help="k/n: every n-th site from k (merge the parquets afterwards)")
     args = ap.parse_args()
 
@@ -71,7 +72,9 @@ def main():
         sites = sites.iloc[k::n]
     ext = pane_extents_nm(args.xs)
     nx, ny = int(ext[0] / SEG_NM), int(ext[1] / SEG_NM)
-    flip_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_seg_url=M630, flip_table=args.table)
+    flip_ds = (DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_sv_url=args.sv_url, flip_table=args.table)
+               if args.sv_url else
+               DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_seg_url=M630, flip_table=args.table))
     plain_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX)
     local = threading.local()
 
