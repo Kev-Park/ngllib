@@ -77,6 +77,20 @@ def load_flip_svs(table_path: str):
     return load("ids"), load("new"), load("out")
 
 
+def flip_sv_patterns(table_path: str) -> set[tuple[int, int]]:
+    """The distinct (fixed v783 segment, drawn label) pairs of a supervoxel
+    table: what a correct flip may change a pixel to/from. From `pat.npy`
+    when the builder wrote it (a whole-history table has ~10^8 rules but only
+    ~10^6 pairs), else computed from the rules."""
+    p = os.path.join(flip_sv_dir(table_path), "pat.npy")
+    if os.path.exists(p):
+        pat = np.load(p)
+    else:
+        _, new, out = load_flip_svs(table_path)
+        pat = np.unique(np.stack([np.asarray(new), np.asarray(out)], 1), axis=0)
+    return set(map(tuple, pat.tolist()))
+
+
 def compose_svs(new, sv, svs):
     """Labels with every listed supervoxel drawn as its recorded label.
 

@@ -79,9 +79,8 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     table = args.table or os.path.join(args.pilot, "pilot.npz")
     if args.sv_url:
-        from ngllib.simulator.em import load_flip_svs
-        _, new_, out_ = load_flip_svs(table)
-        rule_pat = set(zip(np.asarray(new_).tolist(), np.asarray(out_).tolist()))
+        from ngllib.simulator.em import flip_sv_patterns
+        rule_pat = flip_sv_patterns(table)
     else:
         pairs = load_flip_pairs(table)
         rule_pat = {(new, out) for (old, new), out in pairs.items()}   # (fixed label, error label)

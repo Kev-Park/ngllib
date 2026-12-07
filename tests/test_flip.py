@@ -1,5 +1,7 @@
 """Error/fixed flip: compose_flip and the EMTiles label paths (no network)."""
 
+import os
+
 import numpy as np
 import pytest
 
@@ -227,3 +229,15 @@ def test_sv_rules_ignored_without_sv_url(tmp_path):
     ds = DatasetSpec(em_url="precomputed://em", seg_url="precomputed://new", voxel_nm=(4.0, 4.0, 40.0),
                      flip_seg_url="precomputed://old", flip_table=str(p))
     assert EMTiles(Source(ds))._flip()[3] is None
+
+
+def test_flip_sv_patterns(tmp_path):
+    from ngllib.simulator.em import flip_sv_dir, flip_sv_patterns
+    p = tmp_path / "t.npz"
+    d = flip_sv_dir(str(p))
+    os.makedirs(d)
+    for k, v in (("ids", [1, 2, 3]), ("new", [10, 10, 20]), ("out", [7, 7, 8])):
+        np.save(os.path.join(d, f"{k}.npy"), np.array(v, np.uint64))
+    assert flip_sv_patterns(str(p)) == {(10, 7), (20, 8)}
+    np.save(os.path.join(d, "pat.npy"), np.array([[10, 7]], np.uint64))   # the builder's precomputed pairs win
+    assert flip_sv_patterns(str(p)) == {(10, 7)}

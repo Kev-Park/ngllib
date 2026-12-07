@@ -90,9 +90,8 @@ def main():
     rule_pat = None
     if args.gate_cols:
         if args.sv_url:
-            from ngllib.simulator.em import load_flip_svs
-            _, new_, out_ = load_flip_svs(args.table)
-            rule_pat = set(zip(np.asarray(new_).tolist(), np.asarray(out_).tolist()))
+            from ngllib.simulator.em import flip_sv_patterns
+            rule_pat = flip_sv_patterns(args.table)
         else:
             from ngllib.simulator.em import load_flip_pairs
             rule_pat = {(new, out) for (old, new), out in load_flip_pairs(args.table).items()}
