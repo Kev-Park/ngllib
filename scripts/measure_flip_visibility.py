@@ -48,7 +48,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--table", required=True)
     ap.add_argument("--sites", required=True)
-    ap.add_argument("--gate", required=True)
+    ap.add_argument("--gate", help="gate parquet (not needed with --which all)")
     ap.add_argument("--phase", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--xs", type=float, default=1.0, help="crossSectionScale of the window")
@@ -61,10 +61,14 @@ def main():
     args = ap.parse_args()
 
     sites = pd.read_parquet(args.sites)
-    gate = pd.read_parquet(args.gate)
-    passed = gate["passes"].astype(bool)
-    chosen = {"pass": passed, "fail": ~passed, "all": passed | ~passed}[args.which]
-    sites = sites[sites[f"in_{args.phase}"].astype(bool) & sites["site_id"].isin(set(gate.loc[chosen, "site_id"]))]
+    sites = sites[sites[f"in_{args.phase}"].astype(bool)]
+    if args.which != "all":
+        if not args.gate:
+            ap.error("--which pass|fail needs --gate")
+        gate = pd.read_parquet(args.gate)
+        passed = gate["passes"].astype(bool)
+        chosen = passed if args.which == "pass" else ~passed
+        sites = sites[sites["site_id"].isin(set(gate.loc[chosen, "site_id"]))]
     if args.limit:
         sites = sites.sample(n=min(args.limit, len(sites)), random_state=0)
     if args.shard:
