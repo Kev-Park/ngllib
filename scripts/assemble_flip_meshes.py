@@ -16,7 +16,10 @@ DatasetSpec.flip_mesh_dir. Resumable: existing files are skipped.
 Subtracting near the coarse base erases a SMALL base entirely when the atom
 is most of it (a 1-4 um object, 150 nm radius): ~16% of a local bank's
 labels. Those are rebuilt (--l2-datastack) from the base's own level-2 fragments
-minus the subtracted ones (CAVE get_leaves; root ids are immutable).
+minus the subtracted ones (CAVE get_leaves; root ids are immutable). A base
+whose every level-2 node is subtracted is redrawn entirely elsewhere: it gets
+an EMPTY mesh file, so the renderer draws nothing rather than falling back to
+its static (pre-flip) mesh.
 
     PYTHONPATH=<ngllib>/src python scripts/assemble_flip_meshes.py --table <phase>.npz --out <dir>
 """
@@ -49,7 +52,8 @@ def _stores():
 
 
 def build(task) -> tuple[str, str]:
-    label, base, add, sub, out, lod, radius = task
+    label, base, add, sub, out, lod, radius, *rest = task
+    gone = bool(rest and rest[0])     # l2 pass: nothing of the base survives
     path = os.path.join(out, f"{label}.npz")
     if os.path.exists(path):
         return label, "exists"
@@ -66,6 +70,11 @@ def build(task) -> tuple[str, str]:
             parts.append(frags.get(add))
         parts = [(v, f) for v, f in parts if len(f)]
         if not parts:
+            if gone:
+                z3 = np.zeros((0, 3))
+                np.savez(path + ".tmp.npz", vertices=z3.astype("f4"), normals=z3.astype("f4"), faces=z3.astype("i4"))
+                os.replace(path + ".tmp.npz", path)
+                return label, "gone"
             return label, "empty"
         offs = np.cumsum([0] + [len(p[0]) for p in parts[:-1]])
         v = np.concatenate([p[0] for p in parts]).astype("f4")
@@ -140,8 +149,10 @@ def l2_tasks(tasks, datastack, batch: int = 50) -> list:
                 time.sleep(2 ** attempt)
         for t in chunk:
             sub = set(t[3])
-            rest = [int(x) for x in leaves.get(t[1], []) if int(x) not in sub]
-            out.append((t[0], 0, rest + list(t[2]), [], *t[4:]))
+            got_l2 = leaves.get(t[1], [])
+            rest = [int(x) for x in got_l2 if int(x) not in sub]
+            # all of it subtracted (and known: leaves found) -> written as empty
+            out.append((t[0], 0, rest + list(t[2]), [], *t[4:7], bool(len(got_l2)) and not rest and not t[2]))
     return out
 
 

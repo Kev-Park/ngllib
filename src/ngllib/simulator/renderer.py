@@ -1167,6 +1167,10 @@ class SimulatorRenderer:
                             rid, lod, time.monotonic() - t0[0], self._steps - t0[1])
             try:
                 v, vn, f = fut.result(timeout=240 if must_wait else None)
+                if not len(f):
+                    # a prebuilt empty mesh: the flip redraws all of this segment
+                    self._mesh_missing.add(rid)
+                    continue
                 self._renderer.load_mesh(rid, v, f, normals=vn, replace=lod == 0)
                 self._record_mesh_zmax(rid, v)
             except Exception as e:  # noqa: BLE001
