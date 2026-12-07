@@ -8,10 +8,12 @@
 #SBATCH --cpus-per-task=32
 #SBATCH --mem=96G
 #SBATCH --time=08:00:00
-#SBATCH --output=/scratch/kp0374/ngllib-agent/slurm_outputs/flip-vis-%j.out
+#SBATCH --output=/scratch/kp0374/ngllib-agent/slurm_outputs/flip-vis-%A_%a.out
 
 # Per-site 2D visibility at training resolution (scripts/measure_flip_visibility.py).
-#   sbatch --export=ALL,PHASE=eval scripts/measure_flip_visibility.slurm
+#   sbatch --export=ALL,PHASE=eval --array=0-3 scripts/measure_flip_visibility.slurm
+# ~0.5 sites/s per job: shard (array task k of the array size) and merge
+# vis_<phase>_*.parquet afterwards. Without --array: one job, vis_<phase>.parquet.
 set -eu
 NG=/scratch/kp0374/wt/ngllib-search-env
 B=/scratch/kp0374/search_bank_v630_sv3d/local_bank
@@ -19,4 +21,4 @@ PHASE=${PHASE:-eval}
 export PYTHONUNBUFFERED=1 PYTHONPATH=$NG/src
 /scratch/kp0374/ngllib-agent/.venv/bin/python "$NG/scripts/measure_flip_visibility.py" \
   --table "$B/${PHASE}_gated.npz" --sites "$B/local_sites.parquet" --gate "$B/gate_${PHASE}.parquet" \
-  --phase "$PHASE" --out "$B/vis_${PHASE}.parquet" --workers 32 ${EXTRA:-}
+  --phase "$PHASE" --workers 32 ${EXTRA:-}   ${SLURM_ARRAY_TASK_ID:+--shard $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT}   --out "$B/vis_${PHASE}${SLURM_ARRAY_TASK_ID:+_$SLURM_ARRAY_TASK_ID}.parquet"

@@ -50,6 +50,7 @@ def main():
     ap.add_argument("--z-pad", type=int, default=10, help="sections beyond the edit points' z range")
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--shard", help="k/n: every n-th site from k (merge the parquets afterwards)")
     args = ap.parse_args()
 
     sites = pd.read_parquet(args.sites)
@@ -58,6 +59,9 @@ def main():
     sites = sites[sites[f"in_{args.phase}"].astype(bool) & sites["site_id"].isin(ok)]
     if args.limit:
         sites = sites.sample(n=min(args.limit, len(sites)), random_state=0)
+    if args.shard:
+        k, n = (int(x) for x in args.shard.split("/"))
+        sites = sites.iloc[k::n]
     ext = pane_extents_nm(args.xs)
     nx, ny = int(ext[0] / SEG_NM), int(ext[1] / SEG_NM)
     flip_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_seg_url=M630, flip_table=args.table)
