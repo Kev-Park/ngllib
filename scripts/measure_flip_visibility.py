@@ -11,7 +11,12 @@ spanning its edit points +/- --z-pad, comparing the flipped table vs m783:
                drawn_as) on its best section -- what an agent sees at most;
   own_px_med   median over the sections where it shows at all;
   own_sections how many sections show it;
-  other_px_max changed pixels of OTHER sites in the same window (crowding).
+  other_px_max changed pixels of OTHER sites in the same window (crowding);
+  own_dist_nm  distance from the nearest edit point to the nearest own changed
+               pixel (nm, 3D) -- the error must show near the declare target.
+--which fail measures the sites the gate REJECTED (pass their phase's FULL
+table, e.g. <phase>.npz, so their flips are drawn): the gate's `targeted`
+needs one edit-point voxel to flip, which misses clicks on membranes.
 The gate's diff_px also counted the other sites' pixels; this does not.
 
     PYTHONPATH=<ngllib>/src python scripts/measure_flip_visibility.py --table <phase>_gated.npz \
@@ -50,13 +55,15 @@ def main():
     ap.add_argument("--z-pad", type=int, default=10, help="sections beyond the edit points' z range")
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--which", choices=["pass", "fail", "all"], default="pass", help="gate verdicts measured")
     ap.add_argument("--shard", help="k/n: every n-th site from k (merge the parquets afterwards)")
     args = ap.parse_args()
 
     sites = pd.read_parquet(args.sites)
     gate = pd.read_parquet(args.gate)
-    ok = set(gate.loc[gate["passes"].astype(bool), "site_id"])
-    sites = sites[sites[f"in_{args.phase}"].astype(bool) & sites["site_id"].isin(ok)]
+    passed = gate["passes"].astype(bool)
+    chosen = {"pass": passed, "fail": ~passed, "all": passed | ~passed}[args.which]
+    sites = sites[sites[f"in_{args.phase}"].astype(bool) & sites["site_id"].isin(set(gate.loc[chosen, "site_id"]))]
     if args.limit:
         sites = sites.sample(n=min(args.limit, len(sites)), random_state=0)
     if args.shard:
@@ -90,13 +97,20 @@ def main():
             per = own.sum((0, 1))
             oper = (diff & ~own).sum((0, 1))
             shown = per[per > 0]
+            dist = float("nan")
+            if own.any():
+                from scipy.spatial import cKDTree
+                ix = np.argwhere(own)
+                nm = np.column_stack([(lo[0] + ix[:, 0] + 0.5) * SEG_NM, (lo[1] + ix[:, 1] + 0.5) * SEG_NM,
+                                      (z0 + ix[:, 2]) * 40.0])
+                dist = float(cKDTree(nm).query(pts)[0].min())
             rec.update(own_px_max=int(per.max()), own_px_med=float(np.median(shown)) if len(shown) else 0.0,
-                       own_sections=int(len(shown)), n_sections=int(len(per)), other_px_max=int(oper.max()))
+                       own_sections=int(len(shown)), n_sections=int(len(per)), other_px_max=int(oper.max()), own_dist_nm=dist)
         except Exception as e:  # noqa: BLE001 — one unreadable window must not stop the rest
             rec["error"] = str(e)[:100]
         return rec
 
-    print(f"[vis] {args.phase}: {len(sites)} gated sites; window {nx}x{ny} px @16nm (xs {args.xs}), "
+    print(f"[vis] {args.phase}: {len(sites)} sites ({args.which}); window {nx}x{ny} px @16nm (xs {args.xs}), "
           f"z pad {args.z_pad}", flush=True)
     rows, t0 = [], time.time()
     with ThreadPoolExecutor(args.workers) as ex:
