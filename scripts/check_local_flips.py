@@ -24,7 +24,8 @@ import numpy as np
 from ngllib import Environment
 from ngllib.dataset import DatasetSpec
 from ngllib.simulator import SimulatorRenderer
-from ngllib.simulator.em import MeshStore, Source, load_flip_pairs, load_flip_parts, worker_mesh_parts
+from ngllib.simulator.em import (MeshStore, Source, load_flip_pairs, load_flip_parts, worker_mesh_file,
+                                 worker_mesh_parts)
 
 EM = "precomputed://https://bossdb-open-data.s3.amazonaws.com/flywire/fafbv14"
 M783, M630 = "precomputed://gs://flywire_v141_m783", "precomputed://gs://flywire_v141_m630"
@@ -32,9 +33,10 @@ GRAPHENE = "graphene://https://prod.flywire-daf.com/segmentation/1.0/flywire_pub
 VOX = (4.0, 4.0, 40.0)
 
 
-def make(table):
+def make(table, mesh_dir=None):
     ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, mesh_fallback_url=GRAPHENE,
-                     flip_seg_url=M630 if table else None, flip_table=table)
+                     flip_seg_url=M630 if table else None, flip_table=table,
+                     flip_mesh_dir=mesh_dir if table else None)
     r = SimulatorRenderer(dataset=ds, left_pane=True, right_pane=True, not_selected_alpha=0.3)
     return Environment(backend=r, orientation="euler"), r
 
@@ -60,18 +62,27 @@ def main():
     from PIL import Image, ImageDraw, ImageFont
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pilot", required=True)
+    ap.add_argument("--pilot", default=None, help="pilot dir (pilot.npz + pilot_sites.parquet)")
+    ap.add_argument("--table", default=None, help="bank phase table (.npz), instead of --pilot")
+    ap.add_argument("--sites", default=None, help="bank local_sites.parquet (with --table)")
+    ap.add_argument("--phase", default=None, help="keep sites with in_<phase> (with --sites)")
+    ap.add_argument("--mesh-dir", default=None, help="prebuilt flip meshes (flip_mesh_dir)")
+    ap.add_argument("--max-sites", type=int, default=0)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--render", type=int, default=10)
     ap.add_argument("--half-um", type=float, default=3.0)
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    table = os.path.join(args.pilot, "pilot.npz")
+    table = args.table or os.path.join(args.pilot, "pilot.npz")
     pairs = load_flip_pairs(table)
     rule_pat = {(new, out) for (old, new), out in pairs.items()}       # (fixed label, error label)
-    sites = pd.read_parquet(os.path.join(args.pilot, "pilot_sites.parquet"))
+    sites = pd.read_parquet(args.sites or os.path.join(args.pilot, "pilot_sites.parquet"))
+    if args.phase:
+        sites = sites[sites[f"in_{args.phase}"].astype(bool)]
+    if args.max_sites:
+        sites = sites.sample(min(args.max_sites, len(sites)), random_state=0)
     parts = load_flip_parts(table)
-    err_env, err_r = make(table)
+    err_env, err_r = make(table, args.mesh_dir)
     fix_env, fix_r = make(None)
     font = ImageFont.load_default(size=15)
 
@@ -102,7 +113,10 @@ def main():
         # against the same test on the fixed state's segment at that point.
         try:
             d = int(s.drawn_as)
-            if str(d) in parts:
+            mfile = os.path.join(args.mesh_dir, f"{d}.npz") if args.mesh_dir else None
+            if mfile and os.path.exists(mfile):
+                v_err, _, _ = worker_mesh_file(mfile)
+            elif str(d) in parts:
                 l2 = parts[str(d)]
                 if len(l2) > 150:     # agreement is a vertex statistic: a node sample suffices
                     l2 = list(np.random.default_rng(0).choice(l2, 150, replace=False))

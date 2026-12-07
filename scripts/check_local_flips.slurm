@@ -22,4 +22,4 @@ cd /scratch/kp0374/ngllib-agent
 export PYTHONUNBUFFERED=1 PYTHONPATH=$NGLLIB/src
 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
 .venv/bin/python -m pytest -q -p no:cacheprovider "$NGLLIB/tests" 2>&1 | tail -4
-.venv/bin/python "$NGLLIB/scripts/check_local_flips.py" --pilot "$PILOT" --out-dir "$NGLLIB/local_check_${SLURM_JOB_ID}"
+.venv/bin/python "$NGLLIB/scripts/check_local_flips.py" ${ARGS:---pilot $PILOT} --out-dir "$NGLLIB/local_check_${SLURM_JOB_ID}"
