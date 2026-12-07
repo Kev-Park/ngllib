@@ -95,6 +95,7 @@ def main():
     ap.add_argument("--lod", type=int, default=1, help="static base level (0 = finest)")
     ap.add_argument("--sub-radius-nm", type=float, default=150.0)
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--shard", help="k/n: every n-th segment from k (same --out; files are per segment)")
     ap.add_argument("--l2-datastack", default="flywire_fafb_public",
                     help="CAVE datastack to rebuild bases the subtraction emptied from their level-2 fragments "
                          "('' = leave them empty)")
@@ -106,6 +107,9 @@ def main():
     tasks = [(str(int(labels[i])), int(bases[i]), [int(x) for x in al[ao[i]:ao[i + 1]]],
               [int(x) for x in sl[so[i]:so[i + 1]]], args.out, args.lod, args.sub_radius_nm)
              for i in range(len(labels))]
+    if args.shard:
+        k, n = (int(x) for x in args.shard.split("/"))
+        tasks = tasks[k::n]
     print(f"[assemble] {len(tasks)} segments -> {args.out}", flush=True)
     empty = run(tasks, args.workers, "ASSEMBLE_DONE")
     if args.l2_datastack:
