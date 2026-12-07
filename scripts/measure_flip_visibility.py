@@ -17,6 +17,10 @@ spanning its edit points +/- --z-pad, comparing the flipped table vs m783:
 --which fail measures the sites the gate REJECTED (pass their phase's FULL
 table, e.g. <phase>.npz, so their flips are drawn): the gate's `targeted`
 needs one edit-point voxel to flip, which misses clicks on membranes.
+--gate-cols adds the gate's columns (targeted, explained, diff_px, passes) from
+the same window -- over the whole pane and z range, so `explained` is at least
+as strict as gate_local_flips.py's single section -- and the output can be
+passed to finalize as both gate and visibility.
 The gate's diff_px also counted the other sites' pixels; this does not.
 
     PYTHONPATH=<ngllib>/src python scripts/measure_flip_visibility.py --table <phase>_gated.npz \
@@ -58,6 +62,9 @@ def main():
     ap.add_argument("--which", choices=["pass", "fail", "all"], default="pass", help="gate verdicts measured")
     ap.add_argument("--sv-url", help="supervoxel-keyed table (scripts/build_sv_bank.py): the supervoxel layer")
     ap.add_argument("--shard", help="k/n: every n-th site from k (merge the parquets afterwards)")
+    ap.add_argument("--gate-cols", action="store_true",
+                    help="also the CPU gate's columns from the same window (targeted, explained, diff_px), "
+                         "so one pass replaces gate_local_flips.py (output usable as the gate parquet)")
     args = ap.parse_args()
 
     sites = pd.read_parquet(args.sites)
@@ -80,6 +87,15 @@ def main():
                if args.sv_url else
                DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX, flip_seg_url=M630, flip_table=args.table))
     plain_ds = DatasetSpec(em_url=EM, seg_url=M783, voxel_nm=VOX)
+    rule_pat = None
+    if args.gate_cols:
+        if args.sv_url:
+            from ngllib.simulator.em import load_flip_svs
+            _, new_, out_ = load_flip_svs(args.table)
+            rule_pat = set(zip(np.asarray(new_).tolist(), np.asarray(out_).tolist()))
+        else:
+            from ngllib.simulator.em import load_flip_pairs
+            rule_pat = {(new, out) for (old, new), out in load_flip_pairs(args.table).items()}
     local = threading.local()
 
     def tiles():
@@ -111,6 +127,19 @@ def main():
                 nm = np.column_stack([(lo[0] + ix[:, 0] + 0.5) * SEG_NM, (lo[1] + ix[:, 1] + 0.5) * SEG_NM,
                                       (z0 + ix[:, 2]) * 40.0])
                 dist = float(cKDTree(nm).query(pts)[0].min())
+            if rule_pat is not None:
+                # gate: an edit-point voxel flips (fixed atom_new -> drawn_as), and
+                # every changed pixel of the window is some rule's (fixed, drawn) pair
+                v = np.floor(pts / [SEG_NM, SEG_NM, 40.0]).astype(int) - [lo[0], lo[1], z0]
+                inside = np.all((v >= 0) & (v < [nx, ny, z1 - z0]), axis=1)
+                rec["targeted"] = bool(any(own[tuple(q)] for q in v[inside]))
+                rec["diff_px"] = int(diff.sum())
+                if diff.any():
+                    pairs = np.unique(np.stack([lf[diff], le[diff]], 1), axis=0, return_counts=True)
+                    ok = np.array([(int(a), int(b)) in rule_pat for a, b in pairs[0]])
+                    rec["explained"] = float((pairs[1] * ok).sum() / pairs[1].sum())
+                else:
+                    rec["explained"] = float("nan")
             rec.update(own_px_max=int(per.max()), own_px_med=float(np.median(shown)) if len(shown) else 0.0,
                        own_sections=int(len(shown)), n_sections=int(len(per)), other_px_max=int(oper.max()), own_dist_nm=dist)
         except Exception as e:  # noqa: BLE001 — one unreadable window must not stop the rest
@@ -128,6 +157,12 @@ def main():
     v = pd.DataFrame(rows)
     if "error" not in v:
         v["error"] = None
+    if rule_pat is not None:
+        v["targeted"] = v["targeted"].fillna(False).astype(bool)
+        v["passes"] = v["targeted"] & (v["explained"].fillna(1.0) >= 1.0) & v["error"].isna()
+        print(f"GATE {args.phase}: sites {len(v)} | targeted {int(v['targeted'].sum())} | fully explained "
+              f"{int((v['explained'] == 1.0).sum())} | errors {int(v['error'].notna().sum())} | "
+              f"PASS {int(v['passes'].sum())}", flush=True)
     v.to_parquet(args.out, index=False)
     good = v[v["error"].isna()]
     q = good["own_px_max"].quantile([.1, .25, .5, .75, .9]).round().astype(int).tolist()
