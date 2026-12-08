@@ -693,15 +693,21 @@ def _min_cut(edges, sources: list[int], sinks: list[int], weights=None) -> set:
     else:
         # PyChunkedGraph marks edges that must never be cut with an infinite
         # affinity (the Sandbox sends them); NaN means "unknown" -> 1.
-        finite = {}
+        raw = {}
         for e in edges:
             w = float(weights[e])
             if np.isnan(w):
                 w = 1.0
             if np.isfinite(w):
-                finite[e] = max(1, int(round(1000 * w)))
+                raw[e] = max(w, 0.0)
+        # Integer capacities for max-flow (int32): scale so ALL finite edges
+        # together stay below 2**30, whatever range a server's affinities use
+        # (the Sandbox's exceed 1; a fixed x1000 overflowed, validation 1108893).
+        scale = min(1000.0, 2 ** 30 / max(sum(raw.values()), 1e-12))
+        finite = {e: max(1, int(w * scale)) for e, w in raw.items()}
     # Larger than every finite edge together: no minimum cut takes one.
     big = sum(finite.values()) + 1
+    sources, sinks = sorted(set(sources)), sorted(set(sinks))
     cap_of = lambda e: finite.get(e, big)                      # noqa: E731
     s, t = n, n + 1
     rows, cols, caps = [], [], []

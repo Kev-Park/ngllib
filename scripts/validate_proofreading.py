@@ -131,39 +131,30 @@ def public(args):
             check("public: redo restores the exact split", bool((edits.resolve(view) == after).all()))
             act(10)
 
-    # ---- find path along a real route: zoom the 2D pane out to ~25 um so
-    # the clicks span several graph chunks (~4 um each); at the default zoom
-    # every point of the neuron fell in one level-2 node.
-    env.step({**zero, "action_type": 3, "mouse_xy": np.zeros(2, np.float32),
-              "delta_xs_scale": np.asarray([12.0], np.float32)})
-    for _ in range(40):
-        if renderer._tiles.get("ids") is not None and renderer._tile_key == renderer._tile_state_key():
-            break
-        act(3)
-        time.sleep(0.1)
-    wide = grid_picks(renderer, step=40).get(s0, [])
-    if len(wide) >= 2:
-        mine = wide
-    if len(mine) >= 2:
-        l2 = edits._l2_of([q[1].sv for q in mine])
-        pairs = [(i, j) for i, j in itertools.combinations(range(len(mine)), 2) if l2[i] != l2[j]]
-        i, j = max(pairs, key=lambda ij: np.hypot(mine[ij[0]][0][0] - mine[ij[1]][0][0],
-                                                   mine[ij[0]][0][1] - mine[ij[1]][0][1])) if pairs else (0, 1)
-        a, b = mine[i], mine[j]
-        la, lb = int(l2[i]), int(l2[j])
-        act(12, a[0])
-        act(12, b[0])
-        info = act(13)
-        path = np.asarray(info["proofread"]["path"]["nm"] or [], dtype=float)
-        mids = path[1:-1]
-        size_nm = np.asarray(geom.chunk_size) * np.asarray(geom.resolution_nm)
-        steps = np.abs(np.diff(mids, axis=0)) if len(mids) > 1 else np.zeros((0, 3))
-        adjacent = bool((steps <= size_nm * 1.001).all())
-        check("public: find path follows adjacent chunks between the clicks",
-              len(path) >= 2 and adjacent and la != lb and len(path) > 2
-              and np.allclose(path[0], a[1].position_nm) and np.allclose(path[-1], b[1].position_nm),
-              points=len(path), same_l2=la == lb, message=info["proofread_event"]["message"])
-        act(14)
+    # ---- find path along a real route. Its endpoints come from the neuron's
+    # own level-2 graph (two nodes far apart, one supervoxel each, at their
+    # chunk centres): on screen every click fell in one level-2 node, since
+    # the 2D pane (~3.6 um) is narrower than a chunk (~4 um).
+    l2_nodes, _ = edits._l2_graph(s0)
+    ch = geom.chunk(l2_nodes)
+    i, j = max(itertools.combinations(range(len(l2_nodes)), 2),
+               key=lambda ij: np.abs(ch[ij[0]] - ch[ij[1]]).sum()) if len(l2_nodes) > 1 else (0, 0)
+    ends = []
+    for k in (i, j):
+        sv = int(edits.graph.leaves(int(l2_nodes[k]))[0])
+        ends.append((sv, tuple(geom.chunk_center_nm([l2_nodes[k]])[0])))
+    t0 = time.monotonic()
+    path = edits.find_path(*ends) if i != j else np.zeros((0, 3))
+    dt = time.monotonic() - t0
+    mids = path[1:-1]
+    size_nm = np.asarray(geom.chunk_size) * np.asarray(geom.resolution_nm)
+    steps = np.abs(np.diff(path, axis=0)) if len(path) > 1 else np.zeros((0, 3))
+    hops = int(np.abs(ch[i] - ch[j]).max()) if i != j else 0
+    check("public: find path walks adjacent chunks between two distant points",
+          len(path) > 2 and bool((steps <= size_nm * 1.001).all())
+          and np.allclose(path[0], ends[0][1]) and np.allclose(path[-1], ends[1][1])
+          and len(mids) + 1 >= hops,
+          l2_nodes=len(l2_nodes), points=len(path), min_hops=hops, seconds=round(dt, 3))
 
     # ---- edits while viewing the past
     env.reset(options={"state": START, "timestamp": PAST})
