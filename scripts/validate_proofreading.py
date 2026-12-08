@@ -131,7 +131,19 @@ def public(args):
             check("public: redo restores the exact split", bool((edits.resolve(view) == after).all()))
             act(10)
 
-    # ---- find path along a real route
+    # ---- find path along a real route: zoom the 2D pane out to ~25 um so
+    # the clicks span several graph chunks (~4 um each); at the default zoom
+    # every point of the neuron fell in one level-2 node.
+    env.step({**zero, "action_type": 3, "mouse_xy": np.zeros(2, np.float32),
+              "delta_xs_scale": np.asarray([12.0], np.float32)})
+    for _ in range(40):
+        if renderer._tiles.get("ids") is not None and renderer._tile_key == renderer._tile_state_key():
+            break
+        act(3)
+        time.sleep(0.1)
+    wide = grid_picks(renderer, step=40).get(s0, [])
+    if len(wide) >= 2:
+        mine = wide
     if len(mine) >= 2:
         l2 = edits._l2_of([q[1].sv for q in mine])
         pairs = [(i, j) for i, j in itertools.combinations(range(len(mine)), 2) if l2[i] != l2[j]]

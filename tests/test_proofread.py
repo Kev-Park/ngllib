@@ -568,6 +568,10 @@ def test_affinity_weighted_cut_breaks_the_weakest_link():
     assert _min_cut(edges, [1], [4]) == {(1, 2)}            # unweighted: first saturated edge
     w = {(1, 2): 0.9, (2, 3): 0.05, (3, 4): 0.8}
     assert _min_cut(edges, [1], [4], w) == {(2, 3)}
+    # an infinite affinity is never cut, even when it is the weakest-looking
+    # alternative path; NaN counts as 1
+    w = {(1, 2): float("nan"), (2, 3): float("inf"), (3, 4): 0.8}
+    assert _min_cut(edges, [1], [4], w) == {(3, 4)}
 
 
 def test_prefetch_skips_a_sandbox_id_retired_by_undo():

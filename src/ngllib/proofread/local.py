@@ -687,11 +687,23 @@ def _min_cut(edges, sources: list[int], sinks: list[int], weights=None) -> set:
     verts = sorted({v for e in edges for v in e} | set(sources) | set(sinks))
     idx = {v: i for i, v in enumerate(verts)}
     n = len(verts)
-    cap_of = ((lambda e: 1) if weights is None
-              else (lambda e: max(1, int(round(1000 * weights[e])))))
     edges = list(edges)
+    if weights is None:
+        finite = {e: 1 for e in edges}
+    else:
+        # PyChunkedGraph marks edges that must never be cut with an infinite
+        # affinity (the Sandbox sends them); NaN means "unknown" -> 1.
+        finite = {}
+        for e in edges:
+            w = float(weights[e])
+            if np.isnan(w):
+                w = 1.0
+            if np.isfinite(w):
+                finite[e] = max(1, int(round(1000 * w)))
+    # Larger than every finite edge together: no minimum cut takes one.
+    big = sum(finite.values()) + 1
+    cap_of = lambda e: finite.get(e, big)                      # noqa: E731
     s, t = n, n + 1
-    big = sum(cap_of(e) for e in edges) + 1
     rows, cols, caps = [], [], []
     for a, b in edges:
         c = cap_of((a, b))
