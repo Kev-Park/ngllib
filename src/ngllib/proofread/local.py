@@ -167,37 +167,50 @@ class LocalEdits:
         return self._fg.submit(self.resolve, svids)
 
     def resolve(self, svids) -> np.ndarray:
-        """Current segment of each supervoxel (0 stays 0)."""
+        """Current segment of each supervoxel (0 stays 0).
+
+        Thread-safe against concurrent edits: graph lookups happen outside the
+        lock, then the whole mapping is read in ONE locked section, so it never
+        mixes ownership from before and after an edit (a background mapping
+        racing an undo once saw a supervoxel with no owner). If an edit in
+        between made new lookups necessary, it fetches them and maps again.
+        """
         sv = np.asarray(svids, dtype=np.uint64).reshape(-1)
-        out = self.base_roots(sv)
-        with self._lock:
-            touched = np.fromiter(self._touched, dtype=np.uint64)
-        if not touched.size:
-            return out
-        hit = np.isin(out, touched)
-        if hit.any():
+        base = self.base_roots(sv)
+        for _ in range(4):
             with self._lock:
-                # A root held whole (merged, never split) owns all its
-                # supervoxels: no level-2 lookup needed.
-                whole = {int(r): self._owner[("root", int(r))] for r in np.unique(out[hit])
-                         if ("root", int(r)) in self._owner}
-            for i in np.nonzero(hit)[0]:
-                seg = whole.get(int(out[i]))
-                if seg is not None:
-                    out[i] = seg
-                    hit[i] = False
-        if hit.any():
-            idx = np.nonzero(hit)[0]
-            l2 = self._l2_of(sv[idx])
-            with self._lock:
-                for k, i in enumerate(idx):
-                    s = int(sv[i])
-                    seg = (self._owner.get(("sv", s)) or self._owner.get(("l2", int(l2[k])))
-                           or self._owner.get(("root", int(out[i]))))
-                    if seg is None:
-                        raise RuntimeError(f"supervoxel {s} of edited root {int(out[i])} has no owner")
-                    out[i] = seg
-        return out
+                out, need = self._map_locked(sv, base)
+            if need is None:
+                return out
+            self._l2_of(need)
+        raise RuntimeError("supervoxel mapping kept changing under concurrent edits")
+
+    def _map_locked(self, sv: np.ndarray, base: np.ndarray):
+        """(segments, None), or (None, supervoxels needing a level-2 lookup).
+        Caller holds the lock."""
+        out = base.copy()
+        if not self._touched:
+            return out, None
+        hit = np.isin(out, np.fromiter(self._touched, dtype=np.uint64))
+        if not hit.any():
+            return out, None
+        need = []
+        for i in np.nonzero(hit)[0]:
+            s, r = int(sv[i]), int(out[i])
+            # A root held whole (merged, never split) owns all its supervoxels.
+            seg = self._owner.get(("root", r)) or self._owner.get(("sv", s))
+            if seg is None:
+                p = self._l2.get(s)
+                if p is None:
+                    need.append(s)
+                    continue
+                seg = self._owner.get(("l2", p))
+            if seg is None:
+                raise RuntimeError(f"supervoxel {s} of edited root {r} has no owner")
+            out[i] = seg
+        if need:
+            return None, np.asarray(need, dtype=np.uint64)
+        return out, None
 
     def segment_base_roots(self, segment_id: int) -> frozenset[int]:
         """The base roots a segment draws supervoxels from."""

@@ -221,6 +221,90 @@ def test_concurrent_requests_share_one_fetch():
     assert out == [42] * 4 and calls == [21]
 
 
+ALL = list(S.values())
+
+
+def _mapping(e):
+    return tuple(int(x) for x in e.resolve(ALL))
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random_edit_sequences_keep_every_invariant(seed):
+    """Random merges, splits, undos and redos: every supervoxel always has an
+    owner; a split separates its points; undo restores the exact mapping
+    before the op and redo the exact mapping after it; a refused edit
+    changes nothing."""
+    rng = np.random.default_rng(seed)
+    e = edits()
+    done: list[tuple] = []           # (before, after) per applied op, for undo
+    undone: list[tuple] = []
+    for _ in range(120):
+        before = _mapping(e)
+        assert all(before)
+        op = rng.choice(["merge", "split", "undo", "redo"], p=[0.35, 0.35, 0.15, 0.15])
+        try:
+            if op == "merge":
+                i, j = rng.choice(8, 2, replace=False) + 1
+                e.merge(P(i), P(j))
+            elif op == "split":
+                seg = rng.choice(sorted(set(before)))
+                members = [k for k in range(1, 9) if before[k - 1] == seg]
+                if len(members) < 2:
+                    continue
+                i, j = rng.choice(members, 2, replace=False)
+                e.split([P(i)], [P(j)])
+                after = _mapping(e)
+                assert after[i - 1] != after[j - 1]
+            elif op == "undo":
+                e.undo()
+                b, a = done.pop()
+                assert before == a and _mapping(e) == b
+                undone.append((b, a))
+                continue
+            else:
+                e.redo()
+                b, a = undone.pop()
+                assert before == b and _mapping(e) == a
+                done.append((b, a))
+                continue
+        except EditError:
+            assert _mapping(e) == before          # refused: nothing changed
+            continue
+        done.append((before, _mapping(e)))
+        undone.clear()
+
+
+def test_resolve_is_safe_against_concurrent_edits():
+    import threading
+
+    e = edits()
+    stop, errors = threading.Event(), []
+
+    def reader():
+        while not stop.is_set():
+            try:
+                got = e.resolve(ALL)
+                assert all(got)
+            except Exception as ex:  # noqa: BLE001 - collected for the assert
+                errors.append(ex)
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for _ in range(150):
+        try:
+            e.merge(P(2), P(7))
+            e.split([P(1)], [P(6)])
+            e.undo()
+            e.undo()
+        except EditError:
+            pass
+    stop.set()
+    for t in threads:
+        t.join()
+    assert not errors, errors[:3]
+
+
 def test_a_merge_relabels_from_cache_and_a_split_after_parent_prefetch():
     e = edits(prefetch_workers=1)
     view = list(S.values())
