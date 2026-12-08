@@ -81,10 +81,13 @@ def public(args):
         return info
 
     env.reset(options={"state": START})
-    s0 = int(START["segments"][0])
-    picks = grid_picks(renderer)
-    mine = picks.get(s0, [])
-    check("public: points on the selected neuron in view", len(mine) >= 4, n=len(mine))
+    picks = grid_picks(renderer, step=40)
+    s0 = max(picks, key=lambda r: len(picks[r]))             # the largest neuron in view
+    mine = picks[s0]
+    if str(s0) not in renderer.state["segments"]:
+        act(2, mine[0][0])                                   # select it, as a proofreader would
+    check("public: a neuron with enough points in view", len(mine) >= 4
+          and str(s0) in renderer.state["segments"], root=s0, n=len(mine))
     view = renderer.view_supervoxels()
     before = edits.resolve(view)
 
@@ -130,8 +133,12 @@ def public(args):
 
     # ---- find path along a real route
     if len(mine) >= 2:
-        a, b = farthest(mine)
-        la, lb = (int(x) for x in edits._l2_of([a[1].sv, b[1].sv]))
+        l2 = edits._l2_of([q[1].sv for q in mine])
+        pairs = [(i, j) for i, j in itertools.combinations(range(len(mine)), 2) if l2[i] != l2[j]]
+        i, j = max(pairs, key=lambda ij: np.hypot(mine[ij[0]][0][0] - mine[ij[1]][0][0],
+                                                   mine[ij[0]][0][1] - mine[ij[1]][0][1])) if pairs else (0, 1)
+        a, b = mine[i], mine[j]
+        la, lb = int(l2[i]), int(l2[j])
         act(12, a[0])
         act(12, b[0])
         info = act(13)
@@ -141,7 +148,7 @@ def public(args):
         steps = np.abs(np.diff(mids, axis=0)) if len(mids) > 1 else np.zeros((0, 3))
         adjacent = bool((steps <= size_nm * 1.001).all())
         check("public: find path follows adjacent chunks between the clicks",
-              len(path) >= 2 and adjacent and (la == lb or len(path) > 2)
+              len(path) >= 2 and adjacent and la != lb and len(path) > 2
               and np.allclose(path[0], a[1].position_nm) and np.allclose(path[-1], b[1].position_nm),
               points=len(path), same_l2=la == lb, message=info["proofread_event"]["message"])
         act(14)

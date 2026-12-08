@@ -120,8 +120,20 @@ class ChunkedGraph:
 
     def atomic_edges(self, root_id: int, bounds) -> np.ndarray:
         """(n, 2) supervoxel adjacency of a root inside a base-voxel box."""
-        e = self._get(f"node/{int(root_id)}/subgraph", bounds=bounds_param(bounds))["atomic_edges"]
-        return _ids(np.ravel(e)).reshape(-1, 2)
+        return self.subgraph(root_id, bounds)[0]
+
+    def subgraph(self, root_id: int, bounds) -> tuple[np.ndarray, np.ndarray | None]:
+        """((n, 2) supervoxel edges, their affinities or None) inside a box.
+
+        Servers differ: flywire_public answers {"atomic_edges"} with no
+        affinities; the FlyWire Sandbox (a newer PyChunkedGraph) answers
+        {"nodes", "affinities", "areas"}, "nodes" being the edge list."""
+        j = self._get(f"node/{int(root_id)}/subgraph", bounds=bounds_param(bounds))
+        e = j["atomic_edges"] if "atomic_edges" in j else j["nodes"]
+        edges = _ids(np.ravel(e)).reshape(-1, 2)
+        aff = j.get("affinities")
+        aff = np.asarray(aff, dtype=np.float64) if aff is not None and len(aff) == len(edges) else None
+        return edges, aff
 
     def split_preview(self, sources: Sequence[Point], sinks: Sequence[Point]):
         """(supervoxel components [source, sink, ...], illegal) without editing.

@@ -89,6 +89,7 @@ class LocalEdits:
         self._l2_graphs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._chunk_detail: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
         self._l2_svs: dict[int, set[int]] = {}
+        self._affinity: dict[tuple[int, int], float] = {}
         self._prefetched = set()
 
     def _clear_edits(self) -> None:
@@ -297,6 +298,8 @@ class LocalEdits:
         key = ("view", int(segment_id), *np.round(lo_nm / 1000).astype(int), *np.round(hi_nm / 1000).astype(int))
 
         def run():
+            if not self._exists(segment_id):       # retired by an undo since it was queued
+                return
             seg = self._segment(segment_id)
             l2 = [i for k, i in seg.nodes if k == "l2"]
             for _, r in (n for n in seg.nodes if n[0] == "root"):
@@ -321,8 +324,15 @@ class LocalEdits:
         except Exception as e:  # noqa: BLE001 - prefetch only
             logger.warning("proofread chunk prefetch failed: %s", e)
 
+    def _exists(self, segment_id: int) -> bool:
+        """A sandbox id is only a segment while its edit is applied (an undo
+        retires it); every other id is a server root."""
+        return not self.is_local(segment_id) or int(segment_id) in self._segments
+
     def prefetch_segment(self, segment_id: int) -> None:
         """The level-2 graphs a split of this segment will expand."""
+        if not self._exists(segment_id):
+            return
         for _, r in (n for n in self._segment(segment_id).nodes if n[0] == "root"):
             self._background(("l2graph", r), self._l2_graph, r)
 
@@ -483,14 +493,22 @@ class LocalEdits:
 
     def _fetch_detail(self, root, chunk, key):
         # The caches this fetch started with (see _fetch_l2_graph).
-        details, base, l2_svs = self._chunk_detail, self._base, self._l2_svs
+        details, base, l2_svs, affinity = (self._chunk_detail, self._base, self._l2_svs,
+                                           self._affinity)
         hit = details.get(key)
         if hit is not None:
             return hit
         c = np.asarray(chunk)
         leaves = np.asarray(self.graph.leaves(root, self.geom.bounds(c, c)), dtype=np.uint64)
-        edges = np.asarray(self.graph.atomic_edges(root, self.geom.bounds(c - 1, c + 1)),
-                           dtype=np.uint64).reshape(-1, 2)
+        ring = self.geom.bounds(c - 1, c + 1)
+        if hasattr(self.graph, "subgraph"):
+            edges, aff = self.graph.subgraph(root, ring)
+        else:
+            edges, aff = self.graph.atomic_edges(root, ring), None
+        edges = np.asarray(edges, dtype=np.uint64).reshape(-1, 2)
+        if aff is not None:
+            with self._lock:
+                affinity.update(((_edge(int(a), int(b)), float(w)) for (a, b), w in zip(edges, aff)))
         parents = self._l2_of(leaves) if leaves.size else np.zeros(0, np.uint64)
         if edges.size:
             self._l2_of(edges.reshape(-1))
@@ -546,7 +564,12 @@ class LocalEdits:
                     return {e for e in local if (e[0] in a and e[1] in b) or (e[0] in b and e[1] in a)}
             except Exception:  # noqa: BLE001 - public tables refuse previews (401)
                 self.server_cut = False
-        return _min_cut(local, [int(p[0]) for p in sources], [int(p[0]) for p in sinks])
+        weights = None
+        if self._affinity:
+            # Affinity-weighted, as the server's own cut is, where the graph
+            # gave affinities; an edge the server sent none for counts as 1.
+            weights = {e: self._affinity.get(e, 1.0) for e in local}
+        return _min_cut(local, [int(p[0]) for p in sources], [int(p[0]) for p in sinks], weights)
 
     def _node_of(self, seg: _Segment, svids: Iterable[int]) -> list[Node]:
         svids = [int(s) for s in svids]
@@ -658,15 +681,21 @@ def _array_path(geom: ChunkGeometry, l2: np.ndarray, edges: np.ndarray, la: int,
     return np.vstack([ends[:1], mid.reshape(-1, 3), ends[1:]])
 
 
-def _min_cut(edges, sources: list[int], sinks: list[int]) -> set:
-    """Unit-capacity minimum cut separating sources from sinks."""
+def _min_cut(edges, sources: list[int], sinks: list[int], weights=None) -> set:
+    """Minimum cut separating sources from sinks; unit capacities, or
+    `weights` per edge (scaled to integers, as max-flow needs)."""
     verts = sorted({v for e in edges for v in e} | set(sources) | set(sinks))
     idx = {v: i for i, v in enumerate(verts)}
     n = len(verts)
-    s, t, big = n, n + 1, len(edges) + 1
+    cap_of = ((lambda e: 1) if weights is None
+              else (lambda e: max(1, int(round(1000 * weights[e])))))
+    edges = list(edges)
+    s, t = n, n + 1
+    big = sum(cap_of(e) for e in edges) + 1
     rows, cols, caps = [], [], []
     for a, b in edges:
-        rows += [idx[a], idx[b]]; cols += [idx[b], idx[a]]; caps += [1, 1]
+        c = cap_of((a, b))
+        rows += [idx[a], idx[b]]; cols += [idx[b], idx[a]]; caps += [c, c]
     for v in sources:
         rows.append(s); cols.append(idx[v]); caps.append(big)
     for v in sinks:

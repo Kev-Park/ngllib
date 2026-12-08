@@ -544,6 +544,43 @@ def test_server_errors_become_edit_errors():
         g.merge(P(1), P(2))
 
 
+def test_subgraph_reads_both_server_formats():
+    class Get:
+        def __init__(self, body):
+            self.headers, self.body = {}, body
+
+        def get(self, url, **kw):
+            return _Resp(body=self.body)
+
+    old = ChunkedGraph("https://x/api", session=Get({"atomic_edges": [["1", "2"], ["2", "3"]]}))
+    e, aff = old.subgraph(5, np.zeros((3, 2)))
+    assert e.tolist() == [[1, 2], [2, 3]] and aff is None
+    new = ChunkedGraph("https://x/api", session=Get(
+        {"nodes": [["1", "2"], ["2", "3"]], "affinities": [0.9, 0.1], "areas": [5, 6]}))
+    e, aff = new.subgraph(5, np.zeros((3, 2)))
+    assert e.tolist() == [[1, 2], [2, 3]] and aff.tolist() == [0.9, 0.1]
+
+
+def test_affinity_weighted_cut_breaks_the_weakest_link():
+    from ngllib.proofread.local import _min_cut
+
+    edges = [(1, 2), (2, 3), (3, 4)]
+    assert _min_cut(edges, [1], [4]) == {(1, 2)}            # unweighted: first saturated edge
+    w = {(1, 2): 0.9, (2, 3): 0.05, (3, 4): 0.8}
+    assert _min_cut(edges, [1], [4], w) == {(2, 3)}
+
+
+def test_prefetch_skips_a_sandbox_id_retired_by_undo():
+    e = edits(prefetch_workers=1)
+    gone = e.merge(P(2), P(7)).added[0]
+    e.undo()
+    n = len(e.graph.calls)
+    e.prefetch_segment(gone)
+    e.prefetch_view(gone, np.zeros(3), np.full(3, 1e9))
+    e._bg.submit(lambda: None).result()
+    assert len(e.graph.calls) == n                          # never asked the server about it
+
+
 def test_roots_binary_round_trip():
     sess = _Session(_Resp(content=np.asarray([7, 8], dtype=np.uint64).tobytes()))
     out = ChunkedGraph("https://x/api", session=sess).roots([1, 2], stop_layer=2)
