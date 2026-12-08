@@ -136,6 +136,36 @@ class LocalEdits:
     def is_local(self, segment_id: int) -> bool:
         return int(segment_id) >= SYNTHETIC_BASE
 
+    def resolvable(self, svids) -> bool:
+        """Whether `resolve(svids)` would answer from cache, with no request."""
+        with self._lock:
+            base, l2, touched, owner = self._base, self._l2, self._touched, self._owner
+            for s in np.asarray(svids, dtype=np.uint64).reshape(-1):
+                s = int(s)
+                if not s:
+                    continue
+                r = base.get(s)
+                if r is None or (r in touched and ("root", r) not in owner and s not in l2):
+                    return False
+        return True
+
+    def prefetch_parents(self, svids, roots) -> None:
+        """Level-2 parents of the supervoxels of `roots` among `svids` -- what
+        re-labelling the view needs after a split of one of those roots."""
+        sv = np.asarray(svids, dtype=np.uint64).reshape(-1)
+        roots = {int(r) for r in roots}
+
+        def run():
+            base = self.base_roots(sv)
+            mine = sv[np.isin(base, np.fromiter(roots, dtype=np.uint64))]
+            if mine.size:
+                self._l2_of(mine)
+        self._bg.submit(run)
+
+    def resolve_async(self, svids):
+        """`resolve` on the edit pool (never queued behind prefetches)."""
+        return self._fg.submit(self.resolve, svids)
+
     def resolve(self, svids) -> np.ndarray:
         """Current segment of each supervoxel (0 stays 0)."""
         sv = np.asarray(svids, dtype=np.uint64).reshape(-1)
@@ -145,6 +175,17 @@ class LocalEdits:
         if not touched.size:
             return out
         hit = np.isin(out, touched)
+        if hit.any():
+            with self._lock:
+                # A root held whole (merged, never split) owns all its
+                # supervoxels: no level-2 lookup needed.
+                whole = {int(r): self._owner[("root", int(r))] for r in np.unique(out[hit])
+                         if ("root", int(r)) in self._owner}
+            for i in np.nonzero(hit)[0]:
+                seg = whole.get(int(out[i]))
+                if seg is not None:
+                    out[i] = seg
+                    hit[i] = False
         if hit.any():
             idx = np.nonzero(hit)[0]
             l2 = self._l2_of(sv[idx])
@@ -157,6 +198,10 @@ class LocalEdits:
                         raise RuntimeError(f"supervoxel {s} of edited root {int(out[i])} has no owner")
                     out[i] = seg
         return out
+
+    def segment_base_roots(self, segment_id: int) -> frozenset[int]:
+        """The base roots a segment draws supervoxels from."""
+        return self._segment(segment_id).base_roots
 
     def _segment(self, segment_id: int) -> _Segment:
         sid = int(segment_id)

@@ -106,6 +106,30 @@ def main():
     out["frame_ms"] = stats([act(3)[0] for _ in range(args.frames)])
     out["resolve_after_reset"] = timed.take()
 
+    # Graph requests made ON THE STEP THREAD while panning (each pan adopts
+    # new tiles): these block the step; the target is zero.
+    import threading
+
+    main = threading.main_thread()
+    on_main = []
+    inner_roots = edits.graph.roots
+
+    def roots(*a, **kw):
+        if threading.current_thread() is main:
+            on_main.append(1)
+        return inner_roots(*a, **kw)
+
+    edits.graph.roots = roots
+    pan = []
+    for k in range(20):
+        t = time.monotonic()
+        env.step({**zero, "action_type": 3, "mouse_xy": np.zeros(2, np.float32),
+                  "delta_pos": np.asarray([150.0 if k < 10 else -150.0, 0, 0], np.float32)})
+        pan.append(ms(t))
+        time.sleep(0.05)
+    out["pan_step_ms"] = stats(pan)
+    out["pan_graph_requests_on_step_thread"] = len(on_main)
+
     # 2D picks over a grid; find two different segments, and two points of one.
     pick_ms, picks = [], []
     for y in range(150, 801, 130):

@@ -46,6 +46,13 @@ class RemoteEdits:
     def resolve(self, svids) -> np.ndarray:
         return self._lookup(svids)
 
+    def resolvable(self, svids) -> bool:
+        roots = self._roots
+        return all(not s or int(s) in roots for s in np.asarray(svids, dtype=np.uint64).reshape(-1))
+
+    def resolve_async(self, svids):
+        return self._pool.submit(self._lookup, svids)
+
     def prefetch_supervoxels(self, svids) -> None:
         self._pool.submit(self._lookup, svids)
 

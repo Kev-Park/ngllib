@@ -543,8 +543,18 @@ class SimulatorRenderer:
         tiles["sv_payload"] = payload
         tiles["seg_version"] = self.edits.version
         tiles["sv_ids"] = unpack_ids(payload)
-        tiles["ids"] = resolve_id_payload(payload, self.edits.resolve)
-        for k in ("left_canvas", "left_vis", "plane_key", "plane_rgb", "spec_done"):
+        tiles.pop("ids_fut", None)
+        uniq = payload[1] if payload is not None and payload[0] == "pal" else (
+            None if payload is None else np.unique(payload[1]))
+        if uniq is None or self.edits.resolvable(uniq):
+            tiles["ids"] = resolve_id_payload(payload, self.edits.resolve)
+        else:
+            # Never wait on the graph server inside a step: draw the EM
+            # untinted until the mapping lands (Neuroglancer likewise paints
+            # segmentation after imagery); _render swaps it in.
+            tiles["ids"] = None
+            tiles["ids_fut"] = self.edits.resolve_async(uniq)
+        for k in ("left_canvas", "left_vis", "plane_key", "plane_rgb", "spec_done", "shatter"):
             tiles.pop(k, None)
 
     def _tint_inputs(self, tiles: dict[str, Any], vis: tuple[str, ...]):
@@ -555,9 +565,22 @@ class SimulatorRenderer:
         sv = tiles.get("sv_ids")
         if not self.shatter or ids is None or sv is None or not vis:
             return ids, vis
+        cached = tiles.get("shatter")
+        if cached is not None and cached[0] == vis:   # shared by the 2D pane and the plane
+            return cached[1], cached[2]
         mask = np.isin(ids, np.asarray([int(v) for v in vis], dtype=np.uint64))
         shattered = np.where(mask, sv, 0).astype(np.uint64)
-        return shattered, tuple(str(int(s)) for s in np.unique(shattered[shattered != 0]))
+        out = (shattered, tuple(str(int(s)) for s in np.unique(shattered[shattered != 0])))
+        tiles["shatter"] = (vis, *out)
+        return out
+
+    def view_supervoxels(self) -> np.ndarray:
+        """Distinct supervoxels in the current 2D tile (live segmentation)."""
+        sv = self._tiles.get("sv_ids") if self._tiles else None
+        if sv is None:
+            return np.zeros(0, dtype=np.uint64)
+        u = np.unique(sv)
+        return u[u != 0]
 
     def view_box_nm(self) -> tuple[np.ndarray, np.ndarray]:
         """(lo, hi) nm of what the 2D pane shows, one section deep either
@@ -587,19 +610,21 @@ class SimulatorRenderer:
             if hit is None:
                 return None
             pos_nm = np.asarray(hit, dtype=np.float64) * self._voxel_nm
-            # Widening boxes: the drawn (coarse) mesh surface can sit well off
-            # the segmentation boundary -- a +-3-voxel box found the segment
-            # for only 8 of 25 mesh-pixel picks (audit 1100420).
-            for half in ((4, 4, 1), (10, 10, 2), (24, 24, 4)):
-                ids, centres = self._pick_em_tiles().segment_patch(pos_nm, half)
-                if ids is None or not ids.any():
-                    continue
-                segs = self.edits.resolve(ids)
-                mine = np.nonzero(segs == np.uint64(int(rid)))[0]
-                if mine.size:
-                    k = mine[np.argmin(np.linalg.norm(centres[mine] - pos_nm, axis=1))]
-                    return Pick(int(ids[k]), int(rid), tuple(float(v) for v in pos_nm))
-            return None
+            # One wide read: the drawn (coarse) mesh surface can sit well off
+            # the segmentation boundary -- +-3 voxels found the segment for
+            # only 8 of 25 mesh-pixel picks, +-24 for 24 (audits 1100420/1),
+            # and a single read costs one round trip where narrowing boxes
+            # cost up to three.
+            ids, centres = self._pick_em_tiles().segment_patch(pos_nm, (24, 24, 4))
+            if ids is None or not ids.any():
+                return None
+            uniq, inv = np.unique(ids, return_inverse=True)
+            segs = self.edits.resolve(uniq)[inv.reshape(-1)]
+            mine = np.nonzero(segs == np.uint64(int(rid)))[0]
+            if not mine.size:
+                return None
+            k = mine[np.argmin(np.linalg.norm(centres[mine] - pos_nm, axis=1))]
+            return Pick(int(ids[k]), int(rid), tuple(float(v) for v in pos_nm))
         st = self._state
         xs = float(st["crossSectionScale"])
         world = np.asarray([st["position"][0] + (x_css - PANEL_CX_CLICK) * xs,
@@ -1193,9 +1218,25 @@ class SimulatorRenderer:
 
     def _render(self, block_tiles: bool) -> np.ndarray:
         tiles = self._fetch_tiles(block=block_tiles)
+        fut = tiles.get("ids_fut")
+        if fut is not None and (fut.done() or block_tiles):
+            # Mapping landed (or this observation must be exact): it is now
+            # cached, so re-labelling answers without a request.
+            tiles.pop("ids_fut", None)
+            try:
+                fut.result()
+            except Exception as e:  # noqa: BLE001 - relabel retries the lookup
+                logger.warning("supervoxel mapping failed (%s); retrying", e)
+            self._set_labels(tiles, tiles["sv_payload"])
+            if block_tiles and tiles.get("ids_fut") is not None:
+                tiles.pop("ids_fut").result()
+                self._set_labels(tiles, tiles["sv_payload"])
         if (self.edits is not None and tiles.get("sv_payload") is not None
                 and tiles.get("seg_version") != self.edits.version):
             self._set_labels(tiles, tiles["sv_payload"])
+            if block_tiles and tiles.get("ids_fut") is not None:
+                tiles.pop("ids_fut").result()
+                self._set_labels(tiles, tiles["sv_payload"])
         if self._region_fut is not None and self._region_fut.done():
             fut, self._region_fut = self._region_fut, None
             try:

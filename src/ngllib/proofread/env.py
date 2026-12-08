@@ -76,6 +76,16 @@ class ProofreadingEnvironment(Environment):
             lo, hi = self._renderer.view_box_nm()
             for sid in visible:
                 edits.prefetch_view(sid, lo, hi)
+        splitting = s.mode == "cut" or s.multicut.root is not None
+        if (splitting and hasattr(edits, "prefetch_parents")
+                and hasattr(self._renderer, "view_supervoxels") and visible):
+            key = (tuple(visible), getattr(edits, "version", 0))
+            if key != getattr(self, "_parents_key", None):
+                self._parents_key = key
+                roots = set()
+                for sid in visible:
+                    roots.update(edits.segment_base_roots(sid))
+                edits.prefetch_parents(self._renderer.view_supervoxels(), roots)
 
     def _apply_action(self, action) -> None:
         kind = int(action["action_type"])

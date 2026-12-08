@@ -42,7 +42,7 @@ class FakeGraph:
         return bool(np.all(start >= b[:, 0]) and np.all(start < b[:, 1]))
 
     def roots(self, svids, timestamp=None, stop_layer=None):
-        self.calls.append("roots")
+        self.calls.append("roots" if stop_layer is None else f"roots{stop_layer}")
         k = 0 if stop_layer == 2 else 1
         return np.asarray([SV[int(s)][k] for s in svids], dtype=np.uint64)
 
@@ -219,6 +219,57 @@ def test_concurrent_requests_share_one_fetch():
     for t in threads:
         t.join()
     assert out == [42] * 4 and calls == [21]
+
+
+def test_a_merge_relabels_from_cache_and_a_split_after_parent_prefetch():
+    e = edits(prefetch_workers=1)
+    view = list(S.values())
+    e.resolve(view)                                   # the view, mapped once
+    e.merge(P(2), P(7))
+    assert e.resolvable(view)                         # whole roots: no level-2 lookups
+    n2 = e.graph.calls.count("roots2")
+    e.resolve(view)
+    assert e.graph.calls.count("roots2") == n2
+    e.undo()
+    e2 = edits(prefetch_workers=1)
+    e2.resolve(view)
+    e2.split([P(1)], [P(6)])
+    e2.prefetch_parents(view, [R1])
+    e2._bg.submit(lambda: None).result()
+    assert e2.resolvable(view)
+
+
+def test_unmapped_tiles_draw_untinted_and_map_in_the_background():
+    from concurrent.futures import Future
+
+    from ngllib.simulator.renderer import SimulatorRenderer
+
+    class Edits:
+        version = 0
+
+        def __init__(self):
+            self.ready = False
+
+        def resolvable(self, svids):
+            return self.ready
+
+        def resolve(self, svids):
+            return np.asarray(svids, dtype=np.uint64) * 10
+
+        def resolve_async(self, svids):
+            self.ready = True
+            f = Future()
+            f.set_result(self.resolve(svids))
+            return f
+
+    r = object.__new__(SimulatorRenderer)
+    r.edits = Edits()
+    tiles = {}
+    payload = ("pal", np.asarray([0, 3], dtype=np.uint64), np.asarray([[0, 1]], dtype=np.uint16))
+    r._set_labels(tiles, payload)
+    assert tiles["ids"] is None and tiles["ids_fut"].done()
+    r._set_labels(tiles, payload)                     # what _render does once the future lands
+    assert tiles["ids"].tolist() == [[0, 30]] and "ids_fut" not in tiles
 
 
 def test_vectorized_segment_colors_match_neuroglancer_port():
