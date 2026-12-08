@@ -150,13 +150,29 @@ def main():
 
     print(f"[vis] {args.phase}: {len(sites)} sites ({args.which}); window {nx}x{ny} px @16nm (xs {args.xs}), "
           f"z pad {args.z_pad}", flush=True)
-    rows, t0 = [], time.time()
+    # Checkpoints (preemptible partition): every 1000 sites to <out>.part_*.parquet;
+    # a restart loads them and measures only the rest.
+    import glob
+    import os
+    parts = sorted(glob.glob(f"{args.out}.part_*.parquet"))
+    done = pd.concat([pd.read_parquet(f) for f in parts]) if parts else pd.DataFrame({"site_id": []})
+    todo = sites[~sites["site_id"].isin(set(done["site_id"]))]
+    print(f"[vis] resumed {len(done)} from {len(parts)} checkpoints; {len(todo)} to go", flush=True)
+    rows, buf, n_part, t0 = [], [], len(parts), time.time()
+
+    def flush(buf, n):
+        tmp = f"{args.out}.part_{n:05d}.tmp"
+        pd.DataFrame(buf).to_parquet(tmp, index=False)
+        os.replace(tmp, f"{args.out}.part_{n:05d}.parquet")
+
     with ThreadPoolExecutor(args.workers) as ex:
-        for i, r in enumerate(ex.map(one, list(sites.itertuples()))):
-            rows.append(r)
+        for i, r in enumerate(ex.map(one, list(todo.itertuples()))):
+            rows.append(r); buf.append(r)
+            if len(buf) >= 1000:
+                flush(buf, n_part); n_part += 1; buf = []
             if (i + 1) % 2000 == 0:
-                print(f"[vis] {i + 1}/{len(sites)} ({time.time() - t0:.0f}s)", flush=True)
-    v = pd.DataFrame(rows)
+                print(f"[vis] {i + 1}/{len(todo)} ({time.time() - t0:.0f}s)", flush=True)
+    v = pd.concat([done, pd.DataFrame(rows)], ignore_index=True) if len(done) else pd.DataFrame(rows)
     if "error" not in v:
         v["error"] = None
     if rule_pat is not None:
@@ -166,6 +182,8 @@ def main():
               f"{int((v['explained'] == 1.0).sum())} | errors {int(v['error'].notna().sum())} | "
               f"PASS {int(v['passes'].sum())}", flush=True)
     v.to_parquet(args.out, index=False)
+    for f in glob.glob(f"{args.out}.part_*.parquet"):
+        os.remove(f)
     good = v[v["error"].isna()]
     q = good["own_px_max"].quantile([.1, .25, .5, .75, .9]).round().astype(int).tolist()
     print(f"VIS {args.phase}: {len(good)}/{len(v)} measured; own_px_max p10/25/50/75/90 = {q}; "
