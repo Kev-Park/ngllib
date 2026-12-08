@@ -75,6 +75,27 @@ def main():
     args = ap.parse_args()
     out: dict = {}
 
+    # Every HTTP request made on the step (main) thread, by call site: any is
+    # a stall inside a step. Covers requests-based clients (ours, CloudVolume's).
+    import threading
+    import traceback
+
+    import requests
+
+    main_sites: dict[str, int] = {}
+    send = requests.Session.send
+
+    def traced_send(self, request, **kw):
+        if threading.current_thread() is threading.main_thread():
+            frames = [f for f in traceback.extract_stack()[:-1]
+                      if "ngllib" in f.filename or "audit_proofreading" in f.filename]
+            site = " <- ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}"
+                               for f in reversed(frames[-4:]))
+            main_sites[site] = main_sites.get(site, 0) + 1
+        return send(self, request, **kw)
+
+    requests.Session.send = traced_send
+
     t0 = time.monotonic()
     from cloudvolume import CloudVolume
 
@@ -251,6 +272,7 @@ def main():
                            "segments_present": int(np.unique(present).size),
                            "segments_past": int(np.unique(past).size)}
     env.close()
+    out["main_thread_http_by_site"] = dict(sorted(main_sites.items(), key=lambda kv: -kv[1])[:15])
     print(json.dumps(out, indent=1))
     if args.out:
         with open(args.out, "w") as f:

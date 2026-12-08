@@ -200,12 +200,17 @@ def tint_visible(rgb: np.ndarray, ids: np.ndarray, visible) -> None:
     # Same dtype as the map: a uint64/int64 mix makes isin compare as float64,
     # which cannot tell 18-digit ids apart.
     vis = np.unique(np.asarray([int(v) for v in visible], dtype=ids.dtype))
-    mask = np.isin(ids, vis)
-    if not mask.any():
+    # One sort of the image; membership and colours are decided on its
+    # distinct values (a few thousand), not per pixel.
+    uniq, inv = np.unique(ids, return_inverse=True)
+    inv = inv.reshape(ids.shape)
+    member = np.isin(uniq, vis)
+    if not member.any():
         return
-    present, inv = np.unique(ids[mask], return_inverse=True)
-    cols = segment_colors(present) * 255.0
-    rgb[mask] = 0.5 * cols[inv.reshape(-1)] + 0.5 * rgb[mask]
+    mask = member[inv]
+    cols = np.zeros((uniq.size, 3))
+    cols[member] = segment_colors(uniq[member]) * 255.0
+    rgb[mask] = 0.5 * cols[inv[mask]] + 0.5 * rgb[mask]
 
 
 def compose_left_parts(em_gray, ids, visible) -> np.ndarray:
