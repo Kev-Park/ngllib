@@ -14,6 +14,14 @@ spanning its edit points +/- --z-pad, comparing the flipped table vs m783:
   other_px_max changed pixels of OTHER sites in the same window (crowding);
   own_dist_nm  distance from the nearest edit point to the nearest own changed
                pixel (nm, 3D) -- the error must show near the declare target.
+Error EXTENT vs the declare radius (--eps-nm, the search reward's eps):
+  own_in_eps_frac   fraction of own pixels within eps of the nearest edit
+                    point -- the chance a declare aimed at a random visible
+                    error pixel is rewarded;
+  own_far_p50/p90/max_nm  own pixels' distance to the nearest edit point;
+  best_ctr_nm       distance from the nearest edit point to the centroid of
+                    the own pixels on the best section (where it shows most).
+Extent is clipped by the window (pane in-plane, z range +/- --z-pad).
 --which fail measures the sites the gate REJECTED (pass their phase's FULL
 table, e.g. <phase>.npz, so their flips are drawn): the gate's `targeted`
 needs one edit-point voxel to flip, which misses clicks on membranes.
@@ -57,6 +65,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--xs", type=float, default=1.0, help="crossSectionScale of the window")
     ap.add_argument("--z-pad", type=int, default=10, help="sections beyond the edit points' z range")
+    ap.add_argument("--eps-nm", type=float, default=1000.0, help="declare radius for the extent columns")
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--which", choices=["pass", "fail", "all"], default="pass", help="gate verdicts measured")
@@ -126,6 +135,12 @@ def main():
                 nm = np.column_stack([(lo[0] + ix[:, 0] + 0.5) * SEG_NM, (lo[1] + ix[:, 1] + 0.5) * SEG_NM,
                                       (z0 + ix[:, 2]) * 40.0])
                 dist = float(cKDTree(nm).query(pts)[0].min())
+                far = cKDTree(pts).query(nm)[0]
+                best = ix[:, 2] == int(per.argmax())
+                rec.update(own_in_eps_frac=float(np.mean(far <= args.eps_nm)),
+                           own_far_p50_nm=float(np.median(far)), own_far_p90_nm=float(np.percentile(far, 90)),
+                           own_far_max_nm=float(far.max()),
+                           best_ctr_nm=float(cKDTree(pts).query(nm[best].mean(0))[0]))
             if rule_pat is not None:
                 # gate: an edit-point voxel flips (fixed atom_new -> drawn_as), and
                 # every changed pixel of the window is some rule's (fixed, drawn) pair
@@ -189,6 +204,13 @@ def main():
     print(f"VIS {args.phase}: {len(good)}/{len(v)} measured; own_px_max p10/25/50/75/90 = {q}; "
           f">=49 {np.mean(good['own_px_max'] >= 49):.0%}  >=196 {np.mean(good['own_px_max'] >= 196):.0%}  "
           f"zero {np.mean(good['own_px_max'] == 0):.0%}", flush=True)
+    if "own_in_eps_frac" in good:
+        e = good.dropna(subset=["own_in_eps_frac"])
+        print(f"EXTENT {args.phase} (eps {args.eps_nm:.0f} nm, n={len(e)}): own_in_eps_frac p10/25/50 = "
+              f"{e['own_in_eps_frac'].quantile([.1, .25, .5]).round(2).tolist()}; all-in-eps "
+              f"{np.mean(e['own_in_eps_frac'] >= 1):.0%}; best-section centroid within eps "
+              f"{np.mean(e['best_ctr_nm'] <= args.eps_nm):.0%}; own_far_max p50/90 = "
+              f"{e['own_far_max_nm'].quantile([.5, .9]).round().astype(int).tolist()} nm", flush=True)
 
 
 if __name__ == "__main__":
