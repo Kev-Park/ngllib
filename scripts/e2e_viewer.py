@@ -614,6 +614,10 @@ def main():
             wait(lambda: len(ui().get("annotations", [])) == 1, 5)
             page.locator(".ann button.rm").first.click()
             wait(lambda: len(ui().get("annotations", [])) == 0, 5)
+            page.locator("#sp-tabs span", has_text="Transform").click()
+            ok = wait(lambda: page.locator("#sp-body table.xform tr").count() == 4, 5)
+            check("Transform tab shows the source coordinate transform", bool(ok),
+                  text=page.locator("#sp-body").inner_text()[:200])
             # Rendering tab: ignore segment interactions, slice resolution
             page.locator("#sp-tabs span", has_text="Rendering").click()
             page.locator('#sp-body .seg', has_text="720575940621039145").locator("button.rm").click()

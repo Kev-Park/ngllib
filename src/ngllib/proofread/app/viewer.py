@@ -2076,6 +2076,10 @@ class Viewer:
                        {"key": "segmentation", "name": self.spec["seg_name"], "type": "segmentation"}],
             "deleted": list(self.deleted_layers),
             "voxel": [float(v) for v in self.voxel_nm],
+            # Each layer's finest scale, for the Transform tab.
+            "sources": {k: {"resolution": [float(r) for r in s[0].resolution],
+                            "lo": [int(c) for c in s[0].lo], "hi": [int(c) for c in s[0].hi]}
+                        for k, s in self.scales.items() if s},
             "position": [float(v) for v in st["position"]],
             "crossSectionScale": st["crossSectionScale"], "projectionScale": st["projectionScale"],
             "layout": st["layout"], "panes": list(self.layout_panes),

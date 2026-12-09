@@ -420,7 +420,7 @@ function buildSidePanel() {
   layerSel.value = cur || "segmentation";
   if (!layerSel.value) layerSel.value = "segmentation";
   const layer = spLayer();
-  const tabs = layer === "segmentation" ? ["Rendering", "Graph", "Annotations"] : ["Rendering"];
+  const tabs = layer === "segmentation" ? ["Rendering", "Graph", "Annotations", "Transform"] : ["Rendering", "Transform"];
   if (!tabs.includes(spTab)) spTab = tabs[0];
   const th = $("sp-tabs");
   th.innerHTML = "";
@@ -429,7 +429,9 @@ function buildSidePanel() {
   const scroll = body.parentElement.scrollTop;
   body.innerHTML = "";
   const s = ui.settings;
-  if (layer === "image") {
+  if (spTab === "Transform") {
+    renderTransformTab(body, layer);
+  } else if (layer === "image") {
     body.append(el("div", { class: "sec" }, "Rendering"), slider("Opacity", "image", "opacity", s.image.opacity));
   } else if (spTab === "Rendering") {
     const g = s.segmentation;
@@ -471,6 +473,22 @@ function buildSidePanel() {
     renderAnnotationsTab(body);
   }
   body.parentElement.scrollTop = scroll;
+}
+
+// Transform: the source -> viewer coordinate map, as Neuroglancer's Transform
+// tab lays it out (one row per output dimension: scale column, then offset).
+// Read-only: editing it would only misalign the layers.
+function renderTransformTab(body, layer) {
+  const src = (ui.sources || {})[layer];
+  if (!src) { body.append(el("div", { class: "hint" }, "No source loaded.")); return; }
+  const dims = ["x", "y", "z"];
+  const t = el("table", { class: "xform" });
+  t.append(el("tr", {}, el("th", {}, ""), ...dims.map((d) => el("th", {}, `${d} (${+src.resolution[dims.indexOf(d)].toFixed(2)} nm)`)), el("th", {}, "offset")));
+  dims.forEach((d, i) => t.append(el("tr", {}, el("th", {}, `${d}'`),
+    ...dims.map((_, j) => el("td", {}, i === j ? String(+(src.resolution[j] / ui.voxel[i]).toFixed(4)) : "0")), el("td", {}, "0"))));
+  body.append(el("div", { class: "sec" }, "Source dimensions"), t,
+    el("div", { class: "hint" }, `Output dimensions: ${dims.map((d, i) => `${d}' ${+ui.voxel[i].toFixed(2)} nm`).join(", ")}. ` +
+      `Bounds (source voxels): ${src.lo.join(", ")} – ${src.hi.join(", ")}.`));
 }
 
 function nm2vox(nm) { return nm.map((v, i) => Math.floor(v / ui.voxel[i])); }
