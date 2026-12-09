@@ -231,7 +231,10 @@ document.addEventListener("keydown", (e) => {
     if (L) { openSidePanel(L.key); e.preventDefault(); }
     return;
   }
-  if (ctrl && !["z", "s", "=", "+", "-", "_", "x"].includes(k)) return;   // leave browser shortcuts alone
+  if (ctrl && e.shiftKey && k === "s") { $("share").click(); e.preventDefault(); return; }   // save state
+  if (ctrl && e.shiftKey && k === "r") { showJSON(); e.preventDefault(); return; }          // raw state
+  if (!ctrl && e.key === "\\") { toggleStats(); e.preventDefault(); return; }            // statistics
+  if (ctrl && !["z", "s", "=", "+", "-", "_", "x", "m"].includes(k)) return;   // leave browser shortcuts alone
   if (["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.code) || ctrl) e.preventDefault();
   flushMove();
   send({ t: "key", key: e.key, code: e.code, ...mods(e) });
@@ -252,6 +255,7 @@ function onUI(m) {
   const prev = ui;
   ui = m;
   if (m.gl_error && !(prev && prev.gl_error)) toast(m.gl_error);
+  renderStats();
   if (!prev || prev.layout !== m.layout || JSON.stringify(prev.panes) !== JSON.stringify(m.panes)) buildPanes(m.layout, m.panes);
   // top bar
   $("voxel").textContent = m.voxel.map((v) => +v.toFixed(2)).join("×") + " nm³";
@@ -382,6 +386,12 @@ function slider(label, layer, key, value) {
   r.addEventListener("input", () => { val.textContent = (+r.value).toFixed(2); cmd("set", { layer, key, value: +r.value }); });
   return el("div", { class: "row" }, el("label", {}, label), r, val);
 }
+function choice(label, layer, key, value, options) {
+  const s = el("select", { onchange: () => cmd("set", { layer, key, value: +s.value }) });
+  for (const [v, t] of options) s.append(el("option", { value: v }, t));
+  s.value = value;
+  return el("div", { class: "row" }, el("label", {}, label), s);
+}
 function check(label, layer, key, value) {
   const c = el("input", { type: "checkbox", checked: value, onchange: () => cmd("set", { layer, key, value: c.checked }) });
   return el("div", { class: "row" }, c, el("label", {}, label));
@@ -430,7 +440,10 @@ function buildSidePanel() {
       slider("3D opacity", "segmentation", "objectAlpha", g.objectAlpha),
       check("Load meshes", "segmentation", "meshes", g.meshes),
       check("Highlight on hover", "segmentation", "hoverHighlight", g.hoverHighlight),
-      check("Hide segment ID 0", "segmentation", "hideSegmentZero", g.hideSegmentZero));
+      check("Hide segment ID 0", "segmentation", "hideSegmentZero", g.hideSegmentZero),
+      check("Ignore segment interactions", "segmentation", "ignoreSegmentInteractions", !!g.ignoreSegmentInteractions),
+      choice("Resolution (slice)", "segmentation", "sliceResolution", g.sliceResolution || 1,
+        [[1, "full"], [2, "1/2"], [4, "1/4"], [8, "1/8"]]));
     const add = el("input", { class: "text", placeholder: "Enter segment IDs", spellcheck: "false" });
     const doAdd = () => { const ids = add.value.split(/[^0-9]+/).filter(Boolean); if (ids.length) cmd("add_segments", { ids }); add.value = ""; };
     add.addEventListener("keydown", (e) => { if (e.key === "Enter") doAdd(); });
@@ -502,13 +515,15 @@ function renderGraphTab(body) {
   const pp = pr.path.points;
   body.append(el("div", { class: "sec" }, "Find Path"),
     el("div", { class: "btnrow" },
-      el("input", { type: "color", class: "swatch", value: "#ffff00", disabled: true, title: "Path colour" }),
+      el("input", { type: "color", class: "swatch", value: ui.settings.segmentation.pathColor || "#ffff00", title: "Path colour",
+        onchange: (e) => cmd("set", { layer: "segmentation", key: "pathColor", value: e.target.value }) }),
       btn("◦", "Select source and target (Ctrl+click two points)", () => cmd("path_tool"), parmed ? "armed" : ""),
       btn("✔", "Find path", () => cmd("find_path"), "", pp.length !== 2),
       btn("✖", "Clear", () => cmd("clear_path"))));
   const ppl = el("div", { class: "pts" });
   pp.forEach((p, i) => ppl.append(el("div", {}, (i ? "target " : "source ") + nm2vox(p.nm).join(", "))));
-  body.append(ppl, el("div", { class: "hint" }, "Select a source and target to find a (very rough) path between the two."));
+  body.append(ppl, check("Precision mode", "segmentation", "pathPrecision", !!ui.settings.segmentation.pathPrecision),
+    el("div", { class: "hint" }, "Select a source and target to find a (very rough) path between the two."));
   // Sandboxed edit history (simulator only; FlyWire has no edit undo)
   body.append(el("div", { class: "sec" }, "Edits"),
     el("div", { class: "btnrow" },
@@ -519,11 +534,15 @@ function renderGraphTab(body) {
 
 function renderAnnotationsTab(body) {
   const anns = ui.annotations || [];
+  const A = ui.settings.annotation || {};
   const armed = ui.tool === "annotation";
   const file = el("input", { type: "file", accept: ".csv,text/csv", class: "hidden" });
   file.addEventListener("change", async () => {
     const text = await file.files[0].text();
-    const points = text.split(/\r?\n/).map((l) => l.split(/[,;\t]/).map(Number)).filter((r) => r.length >= 3 && r.slice(0, 3).every(Number.isFinite));
+    // x,y,z[,segment ids separated by spaces]; a header row is skipped
+    const points = text.split(/\r?\n/).map((l) => l.split(/[,;\t]/))
+      .filter((r) => r.length >= 3 && r.slice(0, 3).every((v) => v.trim() !== "" && Number.isFinite(+v)))
+      .map((r) => [+r[0], +r[1], +r[2], ...(r[3] || "").trim().split(/\s+/).filter((x) => /^\d+$/.test(x))]);
     cmd("import_annotations", { points });
   });
   body.append(el("div", { class: "sec" }, "Annotations"),
@@ -534,6 +553,8 @@ function renderAnnotationsTab(body) {
         download(new Blob([rows.join("\n")], { type: "text/csv" }), "annotations.csv");
       }),
       btn("Import CSV", "Load points from a CSV (x,y,z in voxels)", () => file.click())), file);
+  body.append(slider("Fill opacity", "annotation", "fillOpacity", A.fillOpacity ?? 1),
+    check("Select segments on import", "annotation", "selectSegmentsOnImport", !!A.selectSegmentsOnImport));
   const list = el("div");
   anns.forEach((a, i) => {
     const row = el("div", { class: "ann" + (i === ui.selected_annotation ? " sel" : ""), title: "Click to move here" },
@@ -570,10 +591,11 @@ const KEYS = [
     ["s", "Toggle slices in 3D"], ["b", "Toggle scale bar"], ["a", "Toggle axis lines"], ["o", "Toggle orthographic 3D projection"],
     ["1 – 9", "Toggle layer visibility"], ["Ctrl+1 – 9", "Layer controls"],
     ["h", "Help"], ["Space / Shift+Space", "Cycle layout"], ["g", "Switch multicut group"], ["i / u", "Segmentation opacity − / +"],
-    ["x", "Dismiss status message"], ["Ctrl+Shift+J", "Show JSON state"]]],
+    ["x", "Dismiss status message"], ["Ctrl+Shift+J / Ctrl+Shift+R", "Show JSON state"],
+    ["Ctrl+Shift+S", "Save state (copy the JSON)"], ["\\", "Statistics"]]],
   ["All data panels", [["Arrow keys", "x / y ± 1"], [", / .", "z ∓ 1 (Shift ×10)"], ["z", "Snap to the nearest axis-aligned orientation"],
     ["Ctrl+= / Ctrl+−", "Zoom in / out"], ["r / e", "Rotate about the view normal"], ["Shift+arrows", "Rotate about the view x / y"],
-    ["m", "Two-point merge mode"], ["c", "Two-point cut mode"], ["Ctrl+S", "Shatter (show supervoxels)"],
+    ["m", "Two-point merge mode"], ["Ctrl+M", "Merge selected (refused: graph layers merge two points)"], ["c", "Two-point cut mode"], ["Ctrl+S", "Shatter (show supervoxels)"],
     ["Wheel", "z ± 1 (Shift ×10, Ctrl+Shift ×100); zoom in 3D"], ["Ctrl+wheel", "Zoom"], ["Double click", "Select / deselect segment"],
     ["Ctrl+click", "Place a point for the armed tool (multicut, find path, annotation)"],
     ["Right click", "Move to mouse position"], ["Ctrl+right click", "Select annotation"],
@@ -582,6 +604,17 @@ const KEYS = [
   ["Slice view", [["Drag", "Translate"], ["Shift+drag", "Rotate"]]],
   ["Perspective view", [["Drag", "Rotate"], ["Shift+drag", "Translate"]]],
 ];
+
+// Statistics (``): loading and render timings, as Neuroglancer's statistics panel.
+let statsOn = false;
+function toggleStats() { statsOn = !statsOn; $("stats").classList.toggle("hidden", !statsOn); if (ui) renderStats(); }
+function renderStats() {
+  if (!statsOn || !ui) return;
+  const L = ui.loading || {};
+  const rows = [["GL", ui.gl || "none (2D only)"], ["tiles loading", L.tiles ?? 0], ["meshes loading", L.meshes ?? 0],
+    ["tile failures", L.failures ?? 0], ...Object.entries(ui.render_ms || {}).map(([k, v]) => [`render `, `${v} ms`])];
+  197609"stats").replaceChildren(...rows.map(([k, v]) => el("div", {}, el("span", { class: "k" }, k), " ", String(v))));
+}
 
 function showHelp() {
   const parts = [];
@@ -663,6 +696,7 @@ document.addEventListener("click", (e) => {
   e.preventDefault();
   $("sidebar").classList.add("hidden");
   ({ help: showHelp, json: showJSON, screenshot, "refresh-meshes": () => cmd("refresh_meshes"),
+    background: () => cmd("toggle", { key: "lightBackground" }), stats: toggleStats,
     "undo-edit": () => cmd("undo_edit"), "redo-edit": () => cmd("redo_edit") })[a.dataset.act]?.();
 });
 

@@ -430,6 +430,16 @@ def test_find_path_runs_through_the_segment():
     assert e.find_path(P(1), P(8)).shape[0] >= 2
 
 
+def test_find_path_nodes_give_the_level2_chain_for_precision_mode():
+    ends, l2 = edits().find_path_nodes(P(1), P(6))
+    assert ends.tolist() == [[1.0, 0.0, 0.0], [6.0, 0.0, 0.0]] and l2 == [L2[1]]
+    assert edits().find_path_nodes(P(1), P(2))[1] == []
+    e = edits()
+    e.merge(P(2), P(7))
+    _, l2 = e.find_path_nodes(P(1), P(6))
+    assert l2 and all(x == L2[1] for x in l2)
+
+
 # ---------------------------------------------------------------- tool state machine
 
 def pick(i, e):

@@ -123,3 +123,5 @@ input.text { background: #fff; color: #000; border: 0; padding: 3px; flex: 1; mi
 #dlg-body h4 { margin: 10px 0 4px; color: #8bc34a; }
 .dlg-actions { margin-top: 8px; display: flex; gap: 8px; }
 .dlg-actions button { background: #e8eaed; color: #000; border: 0; padding: 5px 14px; }
+#stats { position: fixed; left: 8px; bottom: 34px; background: rgba(0,0,0,.8); color: #ddd; font: 11px "Roboto Mono", Consolas, monospace; padding: 6px 8px; border: 1px solid #444; z-index: 30; }
+#stats .k { color: #8ab4f8; }

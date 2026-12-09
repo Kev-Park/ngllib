@@ -320,6 +320,7 @@ class MeshRenderer:
         ])
 
     orthographic = False      # the interactive viewer's `o`; RL panes stay perspective
+    background = (0.0, 0.0, 0.0)   # 3D clear colour (the viewer's background toggle)
 
     def _matrices(self, position_nm, quat, zoom_nm):
         view, proj = projection_camera(
@@ -380,7 +381,7 @@ class MeshRenderer:
         mvp_b = mvp.T.copy().tobytes()  # column-major
         pos = np.asarray(position_nm, dtype="f4")
         self.fbo.use()
-        self.fbo.clear(0.0, 0.0, 0.0, 1.0)
+        self.fbo.clear(*self.background, 1.0)
 
         ldir = -(self._rot(quat) @ np.array([0.0, 0.0, 1.0]))
         ldir /= np.linalg.norm(ldir) + 1e-9

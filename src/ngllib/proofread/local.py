@@ -695,15 +695,25 @@ class LocalEdits:
         """(n, 3) nm points along a shortest path through the segment between
         two of its points -- level-2 chunk centres between the two clicks, so
         as rough as FlyWire's own. Raises if they are not on one segment."""
+        ends, l2 = self.find_path_nodes(a, b)
+        if not l2:
+            return ends
+        mid = self.geom.chunk_center_nm(np.asarray(l2, dtype=np.uint64)).reshape(-1, 3)
+        return np.vstack([ends[:1], mid, ends[1:]])
+
+    def find_path_nodes(self, a: Point, b: Point) -> tuple[np.ndarray, list[int]]:
+        """(the two click positions (2, 3) nm, the level-2 nodes strictly
+        between them along a shortest path) -- for precision mode, which
+        places each node at its mesh fragment instead of its chunk centre."""
         ra, rb = (int(r) for r in self.resolve([a[0], b[0]]))
         if not ra or ra != rb:
             raise EditError("Both path points must be on the same segment")
         ends = np.vstack([np.asarray(a[1], float), np.asarray(b[1], float)])
         la, lb = (int(x) for x in self._l2_of([a[0], b[0]]))
         if la == lb:
-            return ends
+            return ends, []
         if ra not in self._segments:
-            return self._l2_path(ra, la, lb, ends)
+            return ends, _array_path_nodes(*self._l2_graph(ra), la, lb)
         seg = self._expand_roots(self._segment(ra))
         nodes, g, _, _ = self._graph(seg)
         index = {n: i for i, n in enumerate(nodes)}
@@ -718,21 +728,13 @@ class LocalEdits:
             i = pred[i] if i != ia else -9999
         chain.reverse()
         l2 = [nodes[i][1] if nodes[i][0] == "l2" else self._l2[nodes[i][1]] for i in chain]
-        mid = self.geom.chunk_center_nm(np.asarray(l2, dtype=np.uint64))[1:-1]
-        return np.vstack([np.asarray(a[1], float), mid.reshape(-1, 3), np.asarray(b[1], float)])
+        return ends, [int(x) for x in l2[1:-1]]
 
 
-    def _l2_path(self, root: int, la: int, lb: int, ends: np.ndarray) -> np.ndarray:
-        """Find path on an unedited root: breadth-first search straight on its
-        level-2 edge array (no per-node Python objects; big neurons have
-        tens of thousands of level-2 nodes)."""
-        return _array_path(self.geom, *self._l2_graph(root), la, lb, ends)
-
-
-def _array_path(geom: ChunkGeometry, l2: np.ndarray, edges: np.ndarray, la: int, lb: int,
-                ends: np.ndarray) -> np.ndarray:
-    """Shortest level-2 path from la to lb as nm points: the two click
-    positions with the chunk centres of the nodes between them."""
+def _array_path_nodes(l2: np.ndarray, edges: np.ndarray, la: int, lb: int) -> list[int]:
+    """The level-2 nodes strictly between la and lb on a shortest path:
+    breadth-first search straight on the edge array (no per-node Python
+    objects; big neurons have tens of thousands of level-2 nodes)."""
     nodes = np.unique(np.concatenate([l2, np.asarray([la, lb], dtype=np.uint64)]))
     e = np.searchsorted(nodes, edges.reshape(-1)).reshape(-1, 2)
     g = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(nodes),) * 2).tocsr()
@@ -744,8 +746,7 @@ def _array_path(geom: ChunkGeometry, l2: np.ndarray, edges: np.ndarray, la: int,
     while i != ia:
         chain.append(i)
         i = int(pred[i])
-    mid = geom.chunk_center_nm(nodes[chain[::-1]]) if chain else np.zeros((0, 3))
-    return np.vstack([ends[:1], mid.reshape(-1, 3), ends[1:]])
+    return [int(x) for x in nodes[chain[::-1]]]
 
 
 def _connected(edges, sources: list[int], sinks: list[int]) -> bool:

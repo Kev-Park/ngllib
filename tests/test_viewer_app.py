@@ -298,3 +298,14 @@ def test_server_health_without_a_viewer(server):
     c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
     c.request("GET", "/api/health")
     assert json.loads(c.getresponse().read())["ok"] is False
+
+
+def test_saved_states_get_settings_added_since():
+    from ngllib.proofread.app.viewer import default_settings, merge_settings
+
+    old = {"image": {"opacity": 0.5}, "segmentation": {"selectedAlpha": 0.9}, "showSlices": False}
+    got = merge_settings(old)
+    assert got["image"] == {"visible": True, "opacity": 0.5}
+    assert got["segmentation"]["selectedAlpha"] == 0.9 and got["showSlices"] is False
+    assert got["segmentation"]["pathColor"] == default_settings()["segmentation"]["pathColor"]
+    assert got["annotation"] == default_settings()["annotation"]

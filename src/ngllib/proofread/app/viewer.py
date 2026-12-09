@@ -95,9 +95,24 @@ def default_settings() -> dict[str, Any]:
         "segmentation": {"visible": True, "selectedAlpha": 0.5, "notSelectedAlpha": 0.0,
                          "saturation": 1.0, "objectAlpha": 1.0, "meshes": True,
                          "hideSegmentZero": True, "hoverHighlight": True,
-                         "colorSeed": 0, "segmentColors": {}, "multicutOpacity": 0.3},
+                         "colorSeed": 0, "segmentColors": {}, "multicutOpacity": 0.3,
+                         "ignoreSegmentInteractions": False, "sliceResolution": 1,
+                         "pathColor": "#ffff00", "pathPrecision": False},
+        "annotation": {"fillOpacity": 1.0, "selectSegmentsOnImport": False},
         "showSlices": True, "showAxisLines": True, "showScaleBar": True, "orthographic": False,
+        "lightBackground": False,
     }
+
+
+def merge_settings(given) -> dict[str, Any]:
+    """Defaults overlaid with `given` (a saved state may predate a setting)."""
+    out = default_settings()
+    for k, v in (given or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k].update(v)
+        else:
+            out[k] = v
+    return out
 
 
 def visible(segments) -> list[str]:
@@ -324,7 +339,7 @@ class Viewer:
               "layout": "xy-3d", "segments": [],
               "annotations": [], **copy.deepcopy(spec["start"])}
         st.update(copy.deepcopy(self._start_state or {}))
-        st.setdefault("settings", default_settings())
+        st["settings"] = merge_settings(st.get("settings"))
         self.state = st
         self.panes: dict[str, Pane] = {n: Pane(n) for n in ("xy", "xz", "yz", "3d")}
         self._dirty: set[str] = set(self.panes)
@@ -892,6 +907,8 @@ class Viewer:
         self._edit_fut = (word, t0, self._edit_pool.submit(job))
 
     def _select_at(self, pane: Pane, x: float, y: float) -> None:
+        if self.state["settings"]["segmentation"].get("ignoreSegmentInteractions"):
+            return
         if pane.axis is not None:
             sv = self._sv_at(pane, x, y)
             if not sv:
@@ -938,6 +955,9 @@ class Viewer:
             self._command("shatter", {})
         elif ctrl and shift and k == "x":
             self._command("clear_segments", {})
+        elif ctrl and k == "m" and not shift:
+            # FlyWire's graph layer refuses merge-selected (Ctrl+M).
+            self._set_status("Graph-based segmentation only supports two-point merge (m).")
         elif ctrl and k in ("=", "+"):
             self._zoom(pane, -1)
         elif ctrl and k in ("-", "_"):
@@ -1048,7 +1068,7 @@ class Viewer:
             self._set_status("Ctrl+click two points of one segment: source, then target."
                              if self._tool == "path" else "")
         elif name == "find_path":
-            self._set_status(s.find_path())
+            self._find_path()
         elif name == "clear_path":
             self._set_status(s.clear_path())
         elif name == "annotation_tool":
@@ -1059,8 +1079,14 @@ class Viewer:
                 st["annotations"].pop(i)
                 self._selected_annotation = None
         elif name == "import_annotations":
+            pick_segs = st["settings"]["annotation"].get("selectSegmentsOnImport")
             for p in a.get("points", []):
-                st["annotations"].append({"point": [float(c) for c in p[:3]], "segments": []})
+                segs = [str(x) for x in (p[3:] if len(p) > 3 else []) if str(x).isdigit()]
+                st["annotations"].append({"point": [float(c) for c in p[:3]], "segments": segs})
+                if pick_segs:
+                    for sid in segs:
+                        if sid not in visible(st["segments"]):
+                            st["segments"] = [x for x in st["segments"] if str(x).lstrip("!") != sid] + [sid]
         elif name == "shatter":
             seg["shatter"] = not seg.get("shatter", False)
             self._set_status(f"Shatter {'on' if seg['shatter'] else 'off'}.")
@@ -1083,8 +1109,8 @@ class Viewer:
                 st["layout"] = a["layout"]
         elif name == "toggle":
             key = a.get("key")
-            if key in ("showSlices", "showAxisLines", "showScaleBar", "orthographic"):
-                st["settings"][key] = not st["settings"][key]
+            if key in ("showSlices", "showAxisLines", "showScaleBar", "orthographic", "lightBackground"):
+                st["settings"][key] = not st["settings"].get(key)
         elif name == "layer_visible":
             layer = a.get("layer")
             if layer in ("image", "segmentation"):
@@ -1139,7 +1165,7 @@ class Viewer:
                 keep = st["settings"]
                 st.clear()
                 st.update(new)
-                st.setdefault("settings", keep)
+                st["settings"] = merge_settings(st.get("settings") or keep)
                 st.setdefault("annotations", [])
                 st.setdefault("projectionOrientation", list(IDENTITY))
         elif name == "timestamp":
@@ -1162,7 +1188,18 @@ class Viewer:
             cfg = self.state["settings"]["segmentation"]
             if key in ("selectedAlpha", "notSelectedAlpha", "saturation", "objectAlpha", "multicutOpacity"):
                 cfg[key] = float(np.clip(float(value), 0, 1))
-            elif key in ("meshes", "hideSegmentZero", "hoverHighlight"):
+            elif key in ("meshes", "hideSegmentZero", "hoverHighlight", "ignoreSegmentInteractions",
+                         "pathPrecision"):
+                cfg[key] = bool(value)
+            elif key == "sliceResolution" and value in (1, 2, 4, 8):
+                cfg[key] = int(value)
+            elif key == "pathColor" and isinstance(value, str) and len(value) == 7 and value[0] == "#":
+                cfg[key] = value
+        elif layer == "annotation":
+            cfg = self.state["settings"]["annotation"]
+            if key == "fillOpacity":
+                cfg[key] = float(np.clip(float(value), 0, 1))
+            elif key == "selectSegmentsOnImport":
                 cfg[key] = bool(value)
 
     def _set_timestamp(self, value) -> None:
@@ -1446,6 +1483,10 @@ class Viewer:
 
     # ------------------------------------------------------------------ slices
 
+    def _res_factor(self) -> float:
+        """The Rendering tab's slice resolution: 2 draws from data twice as coarse."""
+        return float(self.state["settings"]["segmentation"].get("sliceResolution", 1))
+
     def _level(self, layer: str, pane: Pane) -> int:
         """The coarsest scale with at least one voxel per rendered pixel
         along the pane's horizontal axis (Neuroglancer's choice at its default
@@ -1454,7 +1495,7 @@ class Viewer:
         px = self.px_nm(pane)
         best = 0
         for i, sc in enumerate(self.scales[layer]):
-            if sc.resolution[u] <= px * 1.0001:
+            if sc.resolution[u] <= px * self._res_factor() * 1.0001:
                 best = i
         return best
 
@@ -1548,7 +1589,8 @@ class Viewer:
                     m = np.isin(pal, np.asarray([p.sv for p in group], dtype=np.uint64))
                     rgb[m] = col
                     alpha[m] = max(sel, 0.8)
-        if self.hover is not None and self.hover[1] and cfg["hoverHighlight"]:
+        if (self.hover is not None and self.hover[1] and cfg["hoverHighlight"]
+                and not cfg.get("ignoreSegmentInteractions")):
             m = roots == np.uint64(self.hover[1])
             if m.any():
                 rgb[m] = 0.5 + 0.5 * rgb[m]
@@ -1564,7 +1606,7 @@ class Viewer:
         px = self.px_nm(pane)
         best = 0
         for i, sc in enumerate(self.scales[layer]):
-            if min(sc.resolution[0], sc.resolution[1]) <= px * 1.0001:
+            if min(sc.resolution[0], sc.resolution[1]) <= px * self._res_factor() * 1.0001:
                 best = i
         return best
 
@@ -1746,6 +1788,47 @@ class Viewer:
                 nplan, _ = self._plan(layer, level, pane, p2, W, H)
                 prefetch.extend(k for k, *_ in nplan if not self.tiles.has(k))
 
+    def _path_rgb(self) -> tuple[int, int, int]:
+        h = str(self.state["settings"]["segmentation"].get("pathColor", "#ffff00")).lstrip("#")
+        try:
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            return (255, 255, 0)
+
+    def _find_path(self) -> None:
+        """Find Path off the engine thread (a cold level-2 graph takes
+        seconds). Precision mode places each level-2 node at its mesh
+        fragment (PyChunkedGraph's precision mode) instead of its chunk
+        centre, so the path runs through the neuron."""
+        from ...simulator.em import worker_l2_centroids
+
+        s = self.session
+        if len(s.path_points) != 2:
+            self._set_status("Select a source and target to find a (very rough) path between the two.")
+            return
+        a, b = (p.point for p in s.path_points)
+        precise = bool(self.state["settings"]["segmentation"].get("pathPrecision"))
+        nodes = getattr(self.edits, "find_path_nodes", None)
+
+        def job(_snap):
+            try:
+                if precise and nodes is not None:
+                    ends, l2 = nodes(a, b)
+                    if l2:
+                        rough = self.edits.geom.chunk_center_nm(np.asarray(l2, dtype=np.uint64)).reshape(-1, 3)
+                        cent = self._mesh_pool.submit(worker_l2_centroids, self.source, l2).result(timeout=120)
+                        mid = np.where(np.isnan(cent), rough, cent)
+                        path = np.vstack([ends[:1], mid, ends[1:]])
+                    else:
+                        path = ends
+                else:
+                    path = self.edits.find_path(a, b)
+            except Exception as e:  # noqa: BLE001
+                return None, f"Find path failed: {e}", None
+            s.path = path
+            return None, f"Path found ({len(path)} points{', precision mode' if precise else ''}).", None
+        self._run_edit("Find path", job)
+
     def _overlay_slice(self, pane: Pane, img: np.ndarray) -> np.ndarray:
         from PIL import Image, ImageDraw
 
@@ -1766,24 +1849,36 @@ class Viewer:
             q = to_px(p)
             if q is not None:
                 dr.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=col, outline=outline)
-        for i, a in enumerate(self.state.get("annotations", [])):
-            if i == self._selected_annotation:
-                dot(np.asarray(a["point"]) * self.voxel_nm, (255, 255, 0), 6, outline=(255, 255, 255))
-            else:
-                dot(np.asarray(a["point"]) * self.voxel_nm, (255, 255, 0), 4)
+        anns = self.state.get("annotations", [])
+        if anns:
+            # Point annotations: yellow, filled at the Annotations tab's opacity.
+            fill = int(round(255 * float(self.state["settings"]["annotation"].get("fillOpacity", 1.0))))
+            ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
+            od = ImageDraw.Draw(ov)
+            for i, a in enumerate(anns):
+                q = to_px(np.asarray(a["point"]) * self.voxel_nm)
+                if q is None:
+                    continue
+                sel = i == self._selected_annotation
+                r = 6 if sel else 4
+                od.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=(255, 255, 0, fill),
+                           outline=(255, 255, 255, 255) if sel else (255, 255, 0, 255))
+            im = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
+            dr = ImageDraw.Draw(im)
         s = self.session
         for group, col in ((s.multicut.groups[0], (255, 40, 40)), (s.multicut.groups[1], (60, 90, 255))):
             for p in group:
                 dot(p.position_nm, col, 6, outline=(255, 255, 255))
         if s.source is not None:
             dot(s.source.position_nm, (255, 200, 0), 6, outline=(0, 0, 0))
+        pc = self._path_rgb()
         for p in s.path_points:
-            dot(p.position_nm, (255, 255, 0), 6, outline=(0, 0, 0))
+            dot(p.position_nm, pc, 6, outline=(0, 0, 0))
         if s.path is not None:
             pts = [to_px(p) for p in s.path]
             for a, b in zip(pts[:-1], pts[1:]):
                 if a is not None and b is not None:
-                    dr.line([a, b], fill=(255, 255, 0), width=2)
+                    dr.line([a, b], fill=pc, width=2)
         return np.asarray(im)
 
     # ------------------------------------------------------------------ 3D
@@ -1836,10 +1931,12 @@ class Viewer:
         s = self.session
         markers = [(p.position_nm, (1, 0.15, 0.15, 1)) for p in s.multicut.groups[0]]
         markers += [(p.position_nm, (0.25, 0.35, 1, 1)) for p in s.multicut.groups[1]]
-        markers += [(p.position_nm, (1, 1, 0, 1)) for p in s.path_points]
+        markers += [(p.position_nm, (*(c / 255 for c in self._path_rgb()), 1)) for p in s.path_points]
         markers += [(np.asarray(a["point"]) * self.voxel_nm, (1, 1, 0, 1))
                     for a in self.state.get("annotations", [])]
-        lines = [(s.path, (1, 1, 0, 1))] if s.path is not None else []
+        pc = self._path_rgb()
+        lines = [(s.path, (*(c / 255 for c in pc), 1))] if s.path is not None else []
+        self.gl.background = (1.0, 1.0, 1.0) if cfg.get("lightBackground") else (0.0, 0.0, 0.0)
         return self.gl.render(ids, self.pos_nm(), self.state["projectionOrientation"],
                               float(self.state["projectionScale"]) * self.canonical_nm, colors,
                               em_tile=em_tile, em_extent_nm=ext, axis_lines=cfg["showAxisLines"],

@@ -459,6 +459,24 @@ def worker_mesh_warm(source: Source) -> bool:
 _WORKER_FRAGMENTS: dict = {}
 
 
+def worker_l2_centroids(source: Source, l2_ids) -> np.ndarray:
+    """(n, 3) nm: per level-2 node, the vertex of its mesh fragment nearest
+    the fragment's centroid (NaN where a node has no fragment) -- Find
+    Path's precision mode, as PyChunkedGraph's mesh centroids."""
+    store = _WORKER_FRAGMENTS.get(source)
+    if store is None:
+        store = _WORKER_FRAGMENTS[source] = FragmentStore(source)
+    ids = [int(i) for i in l2_ids]
+    store.get(ids)
+    out = np.full((len(ids), 3), np.nan)
+    for k, i in enumerate(ids):
+        got = store._cache.get(i)
+        if got is not None and len(got[0]):
+            v = np.asarray(got[0], dtype=np.float64)
+            out[k] = v[np.argmin(((v - v.mean(axis=0)) ** 2).sum(axis=1))]
+    return out
+
+
 def worker_mesh_parts(source: Source, root_ids, l2_ids=(), lod: int = 0):
     """One mesh for an edited segment: whole-root meshes (a local merge) plus
     level-2 fragment meshes (a split piece), concatenated, as in worker_mesh."""
