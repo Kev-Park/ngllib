@@ -97,7 +97,8 @@ def default_settings() -> dict[str, Any]:
                          "hideSegmentZero": True, "hoverHighlight": True,
                          "colorSeed": 0, "segmentColors": {}, "multicutOpacity": 0.3,
                          "ignoreSegmentInteractions": False, "sliceResolution": 1,
-                         "pathColor": "#ffff00", "pathPrecision": False, "meshResolution": "full"},
+                         "pathColor": "#ffff00", "pathPrecision": False, "meshResolution": "full",
+                         "skeletons": True},
         # FlyWire defaults: unfilled yellow points, no segment linking.
         "annotation": {"fillOpacity": 0.0, "color": "#ffff00", "selectSegmentsOnImport": False,
                        "bracketShowsSegmentation": False, "selectionShowsSegmentation": False},
@@ -1258,7 +1259,7 @@ class Viewer:
             cfg = self.state["settings"]["segmentation"]
             if key in ("selectedAlpha", "notSelectedAlpha", "saturation", "objectAlpha", "multicutOpacity"):
                 cfg[key] = float(np.clip(float(value), 0, 1))
-            elif key in ("meshes", "hideSegmentZero", "hoverHighlight", "ignoreSegmentInteractions",
+            elif key in ("meshes", "skeletons", "hideSegmentZero", "hoverHighlight", "ignoreSegmentInteractions",
                          "pathPrecision"):
                 cfg[key] = bool(value)
             elif key == "sliceResolution" and value in (1, 2, 4, 8):

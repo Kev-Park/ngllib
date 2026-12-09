@@ -652,6 +652,10 @@ def main():
             check("Resolution (mesh) full upgrades them again", bool(ok), loading=ui().get("loading"))
             page.locator("details.omni summary").click()
             check("Omni Segment Info expands", page.locator("details.omni[open]").count() == 1)
+            page.locator('label:has-text("Load layer skeletons")').locator("..").locator("input").uncheck()
+            ok = wait(lambda: ui()["settings"]["segmentation"]["skeletons"] is False, 5)
+            check("Load layer skeletons toggles the layer setting", bool(ok))
+            page.locator('label:has-text("Load layer skeletons")').locator("..").locator("input").check()
             # keys and menu
             page.mouse.move(cx, cy)
             page.keyboard.press("Control+m")

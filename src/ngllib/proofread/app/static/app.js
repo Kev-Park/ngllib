@@ -447,6 +447,10 @@ function buildSidePanel() {
         [["full", "full"], ["coarse", "coarse"]]),
       slider("Opacity (3d)", "segmentation", "objectAlpha", g.objectAlpha),
       check("Load layer meshes", "segmentation", "meshes", g.meshes),
+      // FlyWire's sources (graphene info, the m783 export) serve no skeletons,
+      // so, as there, the box is kept in the state and loads nothing.
+      check("Load layer skeletons", "segmentation", "skeletons", g.skeletons !== false),
+      el("div", { class: "hint" }, "This layer's source has no skeletons."),
       el("div", { class: "sec" }, "Segment Selection"),
       check("Ignore segment interactions", "segmentation", "ignoreSegmentInteractions", !!g.ignoreSegmentInteractions),
       check("Hide segment ID 0", "segmentation", "hideSegmentZero", g.hideSegmentZero),
