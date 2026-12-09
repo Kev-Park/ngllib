@@ -236,8 +236,11 @@ def test_websocket_messages_both_ways():
     a, b = socket.socketpair()
     ws = WebSocket(a, a.makefile("rb"))
     big = os.urandom(70000)
-    b.sendall(_masked(0x1, b"hello") + _masked(0x2, big)
-              + _masked(0x1, b"frag", fin=False) + _masked(0x0, b"ment") + _masked(0x8, b"\x03\xe8"))
+    data = (_masked(0x1, b"hello") + _masked(0x2, big)
+            + _masked(0x1, b"frag", fin=False) + _masked(0x0, b"ment") + _masked(0x8, b"\x03\xe8"))
+    # From another thread: macOS socketpair buffers hold a few KB, so one
+    # thread writing 70 KB before reading deadlocks there.
+    threading.Thread(target=b.sendall, args=(data,), daemon=True).start()
     assert ws.recv() == "hello"
     assert ws.recv() == big
     assert ws.recv() == "fragment"
