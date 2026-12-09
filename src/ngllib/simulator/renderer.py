@@ -66,6 +66,7 @@ from .em import (
     worker_ids,
     worker_mesh,
     worker_mesh_parts,
+    worker_mesh_warm,
     worker_pane_parts,
     worker_region_svs,
     worker_tile,
@@ -329,6 +330,15 @@ class SimulatorRenderer:
             logger.info("simulator GL: %s", self._renderer.ctx.info["GL_RENDERER"])
         if self._meshes is None:
             self._meshes = MeshStore(self.source)
+            if self.edits is not None:
+                # Live (proofreading) mode: start every mesh worker's data
+                # handles and decode processes now, so the first selection
+                # costs a fetch, not process start-up (~2-3 s measured).
+                for pool in self._mesh_pools():
+                    try:
+                        pool.submit(worker_mesh_warm, self.source)
+                    except Exception as e:  # noqa: BLE001 - warm-up only
+                        logger.warning("mesh worker warm-up failed (%s)", e)
 
     def _ensure_credentials(self) -> None:
         """Make a CAVE token reachable by CloudVolume and its fetch workers.
@@ -423,7 +433,7 @@ class SimulatorRenderer:
             v = vn = f = None
             if pf is not None and pf.get("mesh_fut") is not None:
                 try:
-                    v, vn, f = pf["mesh_fut"].result(timeout=240)
+                    v, vn, f, *_ = pf["mesh_fut"].result(timeout=240)
                 except Exception as e:
                     logger.warning("prefetched mesh failed (%s); inline fetch", e)
                     v = None
@@ -1134,13 +1144,18 @@ class SimulatorRenderer:
                 logger.info("mesh %s lod%d on screen after %.2fs / %d steps",
                             rid, lod, time.monotonic() - t0[0], self._steps - t0[1])
             try:
-                v, vn, f = fut.result(timeout=240 if must_wait else None)
-                self._renderer.load_mesh(rid, v, f, normals=vn, replace=lod == 0)
+                v, vn, f, *rest = fut.result(timeout=240 if must_wait else None)
+                # A coarse request can come back at full resolution (graphene
+                # meshes have one level; some roots lack coarse levels):
+                # then there is nothing to refine, and refetching it doubled
+                # the time to a settled mesh.
+                full = lod == 0 or bool(rest and rest[0])
+                self._renderer.load_mesh(rid, v, f, normals=vn, replace=full)
                 self._record_mesh_zmax(rid, v)
             except Exception as e:  # noqa: BLE001
                 logger.warning("mesh fetch for segment %s failed (%s)", rid, e)
                 continue
-            if lod == 0:
+            if full:
                 self._mesh_fine.discard(rid)
             else:
                 # Coarse level is on screen; queue the refinement.

@@ -439,8 +439,20 @@ def worker_mesh(source: Source, root_id: str, lod: int = 0):
     if store is None:
         store = _WORKER_MESHES[source] = MeshStore(source)
     v, f = store.get(root_id, lod)
+    full = store.is_full(root_id, lod)
     store.drop(root_id, lod)  # worker-side RAM cache would only grow
-    return (v, *_normals_and_faces(v, f))
+    return (v, *_normals_and_faces(v, f), full)
+
+
+def worker_mesh_warm(source: Source) -> bool:
+    """Build this worker's mesh store (data handles, decode processes) now,
+    so the first selection does not pay for it."""
+    store = _WORKER_MESHES.get(source)
+    if store is None:
+        store = _WORKER_MESHES[source] = MeshStore(source)
+    if source.dataset.seg_url.startswith("graphene://"):
+        store._graphene().warm()
+    return True
 
 
 _WORKER_FRAGMENTS: dict = {}
@@ -449,7 +461,7 @@ _WORKER_FRAGMENTS: dict = {}
 def worker_mesh_parts(source: Source, root_ids, l2_ids=(), lod: int = 0):
     """One mesh for an edited segment: whole-root meshes (a local merge) plus
     level-2 fragment meshes (a split piece), concatenated, as in worker_mesh."""
-    parts = [worker_mesh(source, str(r), lod) for r in root_ids]
+    parts = [worker_mesh(source, str(r), lod)[:3] for r in root_ids]
     if len(l2_ids):
         store = _WORKER_FRAGMENTS.get(source)
         if store is None:
@@ -517,9 +529,23 @@ class GrapheneMeshFetcher:
 
     def _decode_pool(self):
         if self._pool is None:
+            from multiprocessing import util
+
             self._pool = ProcessPoolExecutor(
                 self._procs, mp_context=multiprocessing.get_context("spawn"))
+            # Draco decoding holds the GIL (threads gave no speed-up), hence
+            # processes. Shut them down before this process's exit joins its
+            # children -- inside a mesh worker that join otherwise waits on
+            # idle decode processes forever (meshlat job 1110110 hung).
+            util.Finalize(self, self._pool.shutdown,
+                          kwargs={"wait": False, "cancel_futures": True}, exitpriority=10)
         return self._pool
+
+    def warm(self) -> None:
+        """Start the decode processes (and their imports) now, off the
+        critical path of the first mesh."""
+        pool = self._decode_pool()
+        list(pool.map(_decode_draco, [[]] * self._procs))
 
     def _requests(self, root: int) -> list[tuple[str, dict]]:
         m, meta = self._cv.mesh, self._cv.meta
@@ -669,6 +695,7 @@ class MeshStore:
         self._meshes: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = (
             OrderedDict())
         self._fallback = None
+        self._coarse: set = set()
         self._bytes = 0
         if lru_bytes is None:
             mb = os.environ.get("NGL_NATIVE_MESH_LRU_MB")
@@ -694,6 +721,7 @@ class MeshStore:
             self._meshes.move_to_end(key)
             return hit
         mesh = entry = None
+        full = True                # ended at full resolution (no finer level to fetch)
         dataset = getattr(getattr(self, "source", None), "dataset", None)
         graphene = dataset is not None and dataset.seg_url.startswith("graphene://")
         if graphene and not dataset.mesh_url:
@@ -706,6 +734,7 @@ class MeshStore:
                 except Exception:      # noqa: BLE001 - level absent for this id
                     continue
                 mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
+                full = want == 0
                 break
             if mesh is None:
                 try:
@@ -720,6 +749,8 @@ class MeshStore:
         if entry is None:
             entry = (np.asarray(mesh.vertices, dtype="f4"),
                      np.asarray(mesh.faces, dtype="i4"))
+        if not full:
+            self.__dict__.setdefault("_coarse", set()).add(key)
         self._meshes[key] = entry
         self._bytes += entry[0].nbytes + entry[1].nbytes
         # Never evict the entry just inserted, even if it alone exceeds the
@@ -729,12 +760,17 @@ class MeshStore:
             self._bytes -= old[0].nbytes + old[1].nbytes
         return entry
 
+    def is_full(self, root_id: str, lod: int = 0) -> bool:
+        """Whether get(root_id, lod) returned the finest level there is."""
+        return (root_id, lod) not in getattr(self, "_coarse", ())
+
     def _graphene(self) -> "GrapheneMeshFetcher":
         if self._fallback is None:
             self._fallback = GrapheneMeshFetcher(self.source.dataset.seg_url)
         return self._fallback
 
     def drop(self, root_id: str, lod: int = 0) -> None:
+        getattr(self, "_coarse", set()).discard((root_id, lod))
         old = self._meshes.pop((root_id, lod), None)
         if old is not None:
             self._bytes -= old[0].nbytes + old[1].nbytes

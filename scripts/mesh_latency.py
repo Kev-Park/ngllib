@@ -60,6 +60,7 @@ def main():
     ap.add_argument("--position", type=float, nargs=3, default=[158581.0, 72226.0, 2189.0])
     ap.add_argument("--select", nargs="*", default=[], help="root ids to time from scratch")
     ap.add_argument("--merge", nargs=2, metavar="SV,X,Y,Z", help="two merge points (nm)")
+    ap.add_argument("--warmup", type=float, default=8.0, help="seconds to let start-up warm-up finish")
     ap.add_argument("--out")
     args = ap.parse_args()
     seg, mesh = SOURCES[args.dataset]
@@ -75,6 +76,9 @@ def main():
           "projectionOrientation": [0.0, 0.0, 0.0, 1.0], "projectionScale": 20000.0, "segments": []}
     r.reset_to(st)
     r.observe()
+    # FlyWire was measured with its page already loaded: compare warm, after
+    # the renderer's start-up warm-up of its mesh workers has finished.
+    time.sleep(args.warmup)
     out = {"dataset": args.dataset, "select": {}, "merge": None}
     shown: list[str] = []
     for rid in args.select:
