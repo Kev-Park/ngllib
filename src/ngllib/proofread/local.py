@@ -612,12 +612,31 @@ class LocalEdits:
                     return {e for e in local if (e[0] in a and e[1] in b) or (e[0] in b and e[1] in a)}
             except Exception:  # noqa: BLE001 - public tables refuse previews (401)
                 self.server_cut = False
-        weights = None
-        if self._affinity:
-            # Affinity-weighted, as the server's own cut is, where the graph
-            # gave affinities; an edge the server sent none for counts as 1.
-            weights = {e: self._affinity.get(e, 1.0) for e in local}
-        return _min_cut(local, [int(p[0]) for p in sources], [int(p[0]) for p in sinks], weights)
+        # Cut over the whole segment as `_components` will see it: supervoxel
+        # edges (inside the box, and those crossing into it) can be cut;
+        # level-2 connections outside it cannot. Cutting only inside the box
+        # left points joined around it (two cross-sections of one branch).
+        # Affinity-weighted, as the server's own cut is, where the graph gave
+        # affinities; an edge the server sent none for counts as 1.
+        nodes, _, sv_edges, ends = self._graph(seg)
+        index = {n: i for i, n in enumerate(nodes)}
+        cap: dict[tuple[int, int], float] = {}
+        members: dict[tuple[int, int], list] = {}
+        for k, e in enumerate(sv_edges):
+            a, b = index.get(ends[2 * k]), index.get(ends[2 * k + 1])
+            if a is None or b is None or a == b:
+                continue
+            pair = (min(a, b), max(a, b))
+            w = self._affinity.get(e, 1.0) if self._affinity else 1.0
+            cap[pair] = cap.get(pair, 0.0) + (1.0 if np.isnan(w) else w)
+            members.setdefault(pair, []).append(e)
+        for a, b in seg.l2_edges:
+            ia, ib = index[("l2", a)], index[("l2", b)]
+            cap[(min(ia, ib), max(ia, ib))] = float("inf")
+        ends_pts = self._node_of(seg, [int(p[0]) for p in sources] + [int(p[0]) for p in sinks])
+        pts = [index[n] for n in ends_pts]
+        cut = _min_cut(list(cap), pts[:len(sources)], pts[len(sources):], cap)
+        return {e for pair in cut for e in members.get(pair, ())}
 
     def _node_of(self, seg: _Segment, svids: Iterable[int]) -> list[Node]:
         svids = [int(s) for s in svids]

@@ -176,7 +176,8 @@ function attachInput(name, canvas) {
     canvas.focus({ preventScroll: true });
     send({ t: "down", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
     const p = panes[name];
-    if (p && PANE_UV[name] && e.button === 0 && !e.shiftKey && p.view) {
+    // Shift+drag does not pan a slice; Alt+drag may move an annotation instead.
+    if (p && PANE_UV[name] && e.button === 0 && !e.shiftKey && !e.altKey && p.view) {
       const q = pos(e);
       p.drag = { x0: q.x, y0: q.y, pos0: (p.pred || p.view).slice(0, 3), s: p.view[3], moved: false };
     }
@@ -225,6 +226,11 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (!ctrl && k === "h") { showHelp(); e.preventDefault(); return; }
   if (ctrl && e.shiftKey && k === "j") { showJSON(); e.preventDefault(); return; }
+  if (ctrl && !e.shiftKey && /^Digit[1-9]$/.test(e.code)) {          // Ctrl+1-9: that layer's controls
+    const L = ui && ui.layers.filter((x) => !ui.deleted.includes(x.key))[+e.code.slice(5) - 1];
+    if (L) { openSidePanel(L.key); e.preventDefault(); }
+    return;
+  }
   if (ctrl && !["z", "s", "=", "+", "-", "_", "x"].includes(k)) return;   // leave browser shortcuts alone
   if (["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.code) || ctrl) e.preventDefault();
   flushMove();
@@ -284,7 +290,7 @@ function onUI(m) {
   // status line
   if (!prev || prev.status.time !== m.status.time) showStatus(m.status.text);
   if (spOpen && !sidePanelBusy()) {
-    const key = JSON.stringify([m.settings, m.segments, m.proofread, m.tool, m.timestamp, m.annotations, m.busy, m.edits, m.deleted]);
+    const key = JSON.stringify([m.settings, m.segments, m.proofread, m.tool, m.timestamp, m.annotations, m.selected_annotation, m.busy, m.edits, m.deleted]);
     if (key !== lastSpKey) { renderSidePanel(); lastSpKey = key; }
   }
 }
@@ -365,7 +371,7 @@ function sidePanelBusy() {
   // Defer rebuilds while a slider is dragged or text is being typed (an empty
   // focused box, e.g. right after adding an ID, does not block them).
   return spDrag || (a && $("sp-body").contains(a) && a.value !== ""
-    && (a.tagName === "INPUT" && a.type === "text" || a.tagName === "TEXTAREA"));
+    && (a.tagName === "INPUT" && ["text", "datetime-local"].includes(a.type) || a.tagName === "TEXTAREA"));
 }
 
 function slider(label, layer, key, value) {
@@ -433,8 +439,8 @@ function buildSidePanel() {
     body.append(el("div", { class: "sec" }, `Segments (${segs.filter((x) => x.visible).length}/${segs.length})`),
       el("div", { class: "row" }, add, btn("+", "Add", doAdd)),
       el("div", { class: "row" }, allCb,
-        btn("Copy all", "Copy all segment IDs", () => copy(segs.map((x) => x.id).join(", "), "all segment IDs")),
-        btn("Copy visible", "Copy visible segment IDs", () => copy(segs.filter((x) => x.visible).map((x) => x.id).join(", "), "visible segment IDs")),
+        btn("Copy all", "Copy all segment IDs", () => copy(ui.segments.map((x) => x.id).join(", "), "all segment IDs")),
+        btn("Copy visible", "Copy visible segment IDs", () => copy(ui.segments.filter((x) => x.visible).map((x) => x.id).join(", "), "visible segment IDs")),
         btn("Clear", "Remove all segments (Ctrl+Shift+X)", () => cmd("clear_segments"))));
     const list = el("div", { class: "seglist" });
     for (const x of segs) {
@@ -454,6 +460,8 @@ function buildSidePanel() {
 }
 
 function nm2vox(nm) { return nm.map((v, i) => Math.floor(v / ui.voxel[i])); }
+
+let timeDraft = "";
 
 function renderGraphTab(body) {
   const pr = ui.proofread;
@@ -480,7 +488,10 @@ function renderGraphTab(body) {
   if (ui.timestamp) {
     const d = new Date(ui.timestamp * 1000);
     dt.value = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  } else if (timeDraft) {
+    dt.value = timeDraft;                    // a date being entered survives panel rebuilds
   }
+  dt.addEventListener("input", () => { timeDraft = dt.value; });
   body.append(el("div", { class: "sec" }, "Time Control"),
     el("div", { class: "row" }, dt,
       btn("✔", "View the segmentation at this time", () => { if (dt.value) cmd("timestamp", { value: new Date(dt.value).getTime() / 1000 }); }),
@@ -518,13 +529,13 @@ function renderAnnotationsTab(body) {
     el("div", { class: "btnrow" },
       btn("• Point", "Point tool (then Ctrl+click)", () => cmd("annotation_tool"), armed ? "armed" : ""),
       btn("Export CSV", "Download the annotations", () => {
-        const rows = ["x,y,z,segments"].concat(anns.map((a) => `${a.point.map((v) => Math.floor(v)).join(",")},${(a.segments || []).join(" ")}`));
+        const rows = ["x,y,z,segments"].concat((ui.annotations || []).map((a) => `${a.point.map((v) => Math.floor(v)).join(",")},${(a.segments || []).join(" ")}`));
         download(new Blob([rows.join("\n")], { type: "text/csv" }), "annotations.csv");
       }),
       btn("Import CSV", "Load points from a CSV (x,y,z in voxels)", () => file.click())), file);
   const list = el("div");
   anns.forEach((a, i) => {
-    const row = el("div", { class: "ann", title: "Click to move here" },
+    const row = el("div", { class: "ann" + (i === ui.selected_annotation ? " sel" : ""), title: "Click to move here" },
       el("span", {}, `${i + 1}.`), el("span", {}, a.point.map((v) => Math.floor(v)).join(", ")),
       el("span", { class: "dim" }, (a.segments || []).join(" ")),
       el("button", { class: "rm icon small", title: "Delete", onclick: (e) => { e.stopPropagation(); cmd("delete_annotation", { index: i }); } }, "×"));
@@ -556,7 +567,7 @@ $("dialog-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $
 const KEYS = [
   ["Global", [["Ctrl+Z / Ctrl+Shift+Z", "Undo / redo (viewer state)"], ["l", "Recolor segments"], ["Ctrl+Shift+X", "Clear segments"],
     ["s", "Toggle slices in 3D"], ["b", "Toggle scale bar"], ["a", "Toggle axis lines"], ["o", "Toggle orthographic 3D projection"],
-    ["1 – 9", "Toggle layer visibility"],
+    ["1 – 9", "Toggle layer visibility"], ["Ctrl+1 – 9", "Layer controls"],
     ["h", "Help"], ["Space / Shift+Space", "Cycle layout"], ["g", "Switch multicut group"], ["i / u", "Segmentation opacity − / +"],
     ["x", "Dismiss status message"], ["Ctrl+Shift+J", "Show JSON state"]]],
   ["All data panels", [["Arrow keys", "x / y ± 1"], [", / .", "z ∓ 1 (Shift ×10)"], ["z", "Snap 3D orientation"],
@@ -564,7 +575,9 @@ const KEYS = [
     ["m", "Two-point merge mode"], ["c", "Two-point cut mode"], ["Ctrl+S", "Shatter (show supervoxels)"],
     ["Wheel", "z ± 1 (Shift ×10, Ctrl+Shift ×100); zoom in 3D"], ["Ctrl+wheel", "Zoom"], ["Double click", "Select / deselect segment"],
     ["Ctrl+click", "Place a point for the armed tool (multicut, find path, annotation)"],
-    ["Right click", "Move to mouse position"], ["Ctrl+Shift+click", "Refresh mesh"], ["Esc", "Cancel tool"]]],
+    ["Right click", "Move to mouse position"], ["Ctrl+right click", "Select annotation"],
+    ["Alt+drag", "Move annotation"], ["Ctrl+Alt+right click", "Delete annotation"],
+    ["Ctrl+Shift+click", "Refresh mesh"], ["Esc", "Cancel tool"]]],
   ["Slice view", [["Drag", "Translate"]]],
   ["Perspective view", [["Drag", "Rotate"], ["Shift+drag", "Translate"]]],
 ];

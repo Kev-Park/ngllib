@@ -14,7 +14,8 @@
 # Proofreading viewer validation: unit tests + full suite, training-path frame
 # regression against main (the shared renderer changed), then the end-to-end
 # browser test (scripts/e2e_viewer.py). Submit with explicit -o/-e (an
-# --output set in here has died at start). E2E_ONLY=1 skips the first two.
+# --output set in here has died at start). E2E_ONLY=1 skips the first two;
+# PROFILE=1 runs scripts/profile_viewer.py instead of the browser test.
 set -u
 NGLLIB=${NGLLIB:-/scratch/kp0374/wt/ngllib-proofreading}
 MAIN=${MAIN:-/scratch/kp0374/ngllib}
@@ -36,6 +37,11 @@ if [ -n "${E2E_MESA:-}" ]; then
   # A machine without an NVIDIA driver: Mesa's software EGL (llvmpipe).
   export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
   unset CUDA_VISIBLE_DEVICES
+fi
+if [ -n "${PROFILE:-}" ]; then
+  echo "== engine profile"
+  PYTHONPATH=$NGLLIB/src $PY "$NGLLIB/scripts/profile_viewer.py" 2>&1 | grep -v -E "UserWarning|placeholder"
+  exit 0
 fi
 echo "== end-to-end"
 PYTHONPATH=$NGLLIB/src $PY "$NGLLIB/scripts/e2e_viewer.py" --out "$OUT" ${E2E_ARGS:-} 2>&1 \

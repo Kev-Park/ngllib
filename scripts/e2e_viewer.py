@@ -520,6 +520,27 @@ def main():
             text = open(dl.value.path(), encoding="utf-8").read()
             check("annotations export as CSV", text.startswith("x,y,z") and len(text.splitlines()) == 2, csv=text[:120])
             page.keyboard.press("Escape")
+            x0 = ui()["annotations"][0]["point"][0]
+            page.mouse.move(cx + 20, cy + 20)
+            page.keyboard.down("Alt")
+            page.mouse.down()
+            for i in range(1, 5):
+                page.mouse.move(cx + 20 + 10 * i, cy + 20)
+            page.mouse.up()
+            page.keyboard.up("Alt")
+            expect = 40 * ui()["nm_per_css_px"] / ui()["voxel"][0]
+            ok = wait(lambda: abs(ui()["annotations"][0]["point"][0] - x0 - expect) < 1.5, 5)
+            check("Alt+drag moves an annotation", bool(ok), dx=ui()["annotations"][0]["point"][0] - x0, expect=expect)
+            page.keyboard.down("Control")
+            page.mouse.click(cx + 60, cy + 20, button="right")
+            ok = wait(lambda: ui().get("selected_annotation") == 0, 5)
+            check("Ctrl+right click selects an annotation", bool(ok))
+            page.keyboard.down("Alt")
+            page.mouse.click(cx + 60, cy + 20, button="right")
+            page.keyboard.up("Alt")
+            page.keyboard.up("Control")
+            ok = wait(lambda: len(ui().get("annotations", [])) == 0, 5)
+            check("Ctrl+Alt+right click deletes it", bool(ok))
         except Exception as e:  # noqa: BLE001 - record and continue
             check("chrome section ran", False, error=f"{type(e).__name__}: {e}"[:300])
             shot("chrome_error")

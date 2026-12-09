@@ -343,6 +343,9 @@ class Viewer:
         self._busy: str | None = None
         self._loading = None
         self._last_prefetch = 0.0
+        self._last_input = 0.0
+        self._last_3d = 0.0
+        self._selected_annotation = None  # Ctrl+right-click
         self._prefetch_key = None
         self._view_pals = {}             # slice pane -> {tile key: palette} drawn last frame
         self._preview = None             # (points key, edits version, sides fn, per-tile cache)
@@ -425,6 +428,8 @@ class Viewer:
             if p is not None:
                 p.inflight = max(0, p.inflight - 1)
             return
+        if t in ("move", "wheel", "key", "down"):
+            self._last_input = time.monotonic()
         if t == "move":                    # the bulk of a recording: keep it compact
             self._record("move", pane=m.get("pane"), x=m.get("x"), y=m.get("y"),
                          b=m.get("buttons", 0), s=int(bool(m.get("shift"))))
@@ -501,11 +506,25 @@ class Viewer:
         button = int(m.get("button", 0))
         if t == "down":
             if button == 2:
-                self._move_to(pane, x, y)
+                ann = self._annotation_at(pane, x, y) if ctrl else None
+                if ctrl and alt:
+                    if ann is not None:
+                        self.state["annotations"].pop(ann)
+                        self._selected_annotation = None
+                        self._set_status("Annotation deleted.")
+                        self._touch()
+                elif ctrl:
+                    self._selected_annotation = ann
+                    self._ui_dirty = True
+                    self._touch([p for p in self.layout_panes if p != "3d"])
+                else:
+                    self._move_to(pane, x, y)
                 return
             if button == 0:
                 self._drag = {"pane": pane.name, "x0": x, "y0": y, "x": x, "y": y,
-                              "moved": False, "ctrl": ctrl, "shift": shift, "alt": alt}
+                              "moved": False, "ctrl": ctrl, "shift": shift, "alt": alt,
+                              # Alt+drag on an annotation moves it
+                              "annotation": self._annotation_at(pane, x, y) if alt else None}
             return
         if t == "up" and button == 0 and self._drag is not None:
             d = self._drag
@@ -525,6 +544,12 @@ class Viewer:
                 return
             d["moved"] = True
             d["x"], d["y"] = x, y
+            if d.get("annotation") is not None and d["annotation"] < len(self.state["annotations"]):
+                a = self.state["annotations"][d["annotation"]]
+                p = self.slice_world_nm(pane, x, y) / self.voxel_nm
+                a["point"] = [float(c) for c in p]
+                self._touch([q for q in self.layout_panes if q != "3d"] + ["3d"])
+                return
             shift = bool(m.get("shift"))
             if pane.axis is not None:
                 if shift:
@@ -569,6 +594,24 @@ class Viewer:
             return int(self.edits.resolve([sv])[0]) or None
         self.edits.prefetch_supervoxels([sv])
         return None
+
+    def _annotation_at(self, pane: Pane, x: float, y: float, radius: float = 8.0) -> int | None:
+        """Index of the point annotation drawn nearest (x, y) in a slice pane,
+        within `radius` css pixels."""
+        if pane.axis is None:
+            return None
+        u, v, w = AXES[pane.axis]
+        s = float(self.state["crossSectionScale"]) * self.canonical_nm
+        pos = self.pos_nm()
+        best, best_d = None, radius
+        for i, a in enumerate(self.state.get("annotations", [])):
+            p = np.asarray(a["point"], dtype=np.float64) * self.voxel_nm
+            if abs(p[w] - pos[w]) > self.voxel_nm[w] / 2:
+                continue
+            d = math.hypot(pane.css[0] / 2 + (p[u] - pos[u]) / s - x, pane.css[1] / 2 + (p[v] - pos[v]) / s - y)
+            if d <= best_d:
+                best, best_d = i, d
+        return best
 
     def _translate_slice(self, pane: Pane, dx: float, dy: float) -> None:
         u, v, _ = AXES[pane.axis]
@@ -951,6 +994,7 @@ class Viewer:
             i = int(a.get("index", -1))
             if 0 <= i < len(st["annotations"]):
                 st["annotations"].pop(i)
+                self._selected_annotation = None
         elif name == "import_annotations":
             for p in a.get("points", []):
                 st["annotations"].append({"point": [float(c) for c in p[:3]], "segments": []})
@@ -1547,8 +1591,11 @@ class Viewer:
             q = to_px(p)
             if q is not None:
                 dr.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=col, outline=outline)
-        for a in self.state.get("annotations", []):
-            dot(np.asarray(a["point"]) * self.voxel_nm, (255, 255, 0), 4)
+        for i, a in enumerate(self.state.get("annotations", [])):
+            if i == self._selected_annotation:
+                dot(np.asarray(a["point"]) * self.voxel_nm, (255, 255, 0), 6, outline=(255, 255, 255))
+            else:
+                dot(np.asarray(a["point"]) * self.voxel_nm, (255, 255, 0), 4)
         s = self.session
         for group, col in ((s.multicut.groups[0], (255, 40, 40)), (s.multicut.groups[1], (60, 90, 255))):
             for p in group:
@@ -1607,6 +1654,14 @@ class Viewer:
 
     # ------------------------------------------------------------------ frames
 
+    def _defer_3d(self) -> bool:
+        """Whether to hold back a slow 3D frame (software GL: 100+ ms) while
+        input keeps coming, so the slices stay responsive; it still updates
+        twice a second, and in full once input pauses."""
+        now = time.monotonic()
+        return (self.perf.get("3d", 0) > 30 and now - self._last_input < 0.25
+                and now - self._last_3d < 0.5)
+
     def _render_dirty(self) -> None:
         from PIL import Image
 
@@ -1617,6 +1672,8 @@ class Viewer:
             pane = self.panes[name]
             if pane.inflight >= 2 or pane.css == (1, 1):
                 continue
+            if name == "3d" and self._defer_3d():
+                continue
             self._dirty.discard(name)
             t0 = time.perf_counter()
             if pane.axis is not None:
@@ -1625,6 +1682,7 @@ class Viewer:
                 img = self._overlay_slice(pane, img)
             else:
                 img = self._render_3d(pane)
+                self._last_3d = time.monotonic()
             buf = io.BytesIO()
             Image.fromarray(img).save(buf, format="JPEG", quality=self.jpeg_quality, subsampling=0)
             pane.seq += 1
@@ -1674,6 +1732,7 @@ class Viewer:
                 "selected": bool(self.hover[1]) and str(self.hover[1]) in visible(st["segments"])},
             "segments": segs,
             "settings": st["settings"], "annotations": st.get("annotations", []),
+            "selected_annotation": self._selected_annotation,
             "status": {"text": text, "time": when},
             "tool": self._tool, "busy": self._busy,
             "proofread": s.summary(),

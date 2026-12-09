@@ -138,6 +138,18 @@ def test_split_preview_shows_the_pieces_without_editing():
     assert e.version == v and e.resolve([S[1], S[6]]).tolist() == [R1, R1]
 
 
+def test_split_cuts_a_loop_that_leaves_the_refined_box(monkeypatch):
+    # s1-s4 closes s1-s2-s3-s4 into a loop; splitting s1 from s2 refines only
+    # chunk 0, so the cut must also sever the way around through chunk 1.
+    monkeypatch.setitem(globals(), "EDGES", EDGES + [(S[1], S[4])])
+    e = edits()
+    sides, illegal = e.split_preview([P(1)], [P(2)])
+    assert not illegal and sides([S[1], S[2]]).tolist() == [1, 2]
+    r = e.split([P(1)], [P(2)])
+    a, b = e.resolve([S[1], S[2]]).tolist()
+    assert a != b and {a, b} <= set(r.added)
+
+
 def test_split_after_merge_restores_the_two_roots():
     e = edits()
     e.merge(P(2), P(7))
