@@ -639,6 +639,19 @@ def main():
             st = stats("xy")
             check("slice resolution 1/2 still draws the EM", bool(ok) and st["std"] > 10, **st)
             page.locator('.row:has-text("Resolution (slice)") select').select_option("1")
+            # Resolution (mesh): coarse swaps resident meshes down, full brings them back
+            remote = [s["id"] for s in ui()["segments"] if s["visible"] and not s.get("local")]
+            page.locator('.row:has-text("Resolution (mesh)") select').select_option("coarse")
+            ok = wait(lambda: ui()["settings"]["segmentation"]["meshResolution"] == "coarse"
+                      and ui()["loading"]["meshes"] == 0, 60)   # single-level meshes have no coarse level
+            check("Resolution (mesh) coarse settles", bool(ok), remote=len(remote),
+                  loading=ui().get("loading"))
+            page.locator('.row:has-text("Resolution (mesh)") select').select_option("full")
+            ok = wait(lambda: ui()["settings"]["segmentation"]["meshResolution"] == "full"
+                      and ui()["loading"]["meshes"] == 0 and ui()["loading"]["coarse_meshes"] == 0, 90)
+            check("Resolution (mesh) full upgrades them again", bool(ok), loading=ui().get("loading"))
+            page.locator("details.omni summary").click()
+            check("Omni Segment Info expands", page.locator("details.omni[open]").count() == 1)
             # keys and menu
             page.mouse.move(cx, cy)
             page.keyboard.press("Control+m")

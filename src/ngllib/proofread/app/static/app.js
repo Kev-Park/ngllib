@@ -387,7 +387,7 @@ function slider(label, layer, key, value) {
   return el("div", { class: "row" }, el("label", {}, label), r, val);
 }
 function choice(label, layer, key, value, options) {
-  const s = el("select", { onchange: () => cmd("set", { layer, key, value: +s.value }) });
+  const s = el("select", { onchange: () => cmd("set", { layer, key, value: typeof value === "number" ? +s.value : s.value }) });
   for (const [v, t] of options) s.append(el("option", { value: v }, t));
   s.value = value;
   return el("div", { class: "row" }, el("label", {}, label), s);
@@ -435,17 +435,22 @@ function buildSidePanel() {
     body.append(el("div", { class: "sec" }, "Rendering"), slider("Opacity", "image", "opacity", s.image.opacity));
   } else if (spTab === "Rendering") {
     const g = s.segmentation;
-    body.append(el("div", { class: "sec" }, "Rendering"),
+    // Sections as FlyWire's Rendering tab groups them.
+    body.append(el("div", { class: "sec" }, "2D Visualization"),
       slider("Opacity (on)", "segmentation", "selectedAlpha", g.selectedAlpha),
       slider("Opacity (off)", "segmentation", "notSelectedAlpha", g.notSelectedAlpha),
       slider("Saturation", "segmentation", "saturation", g.saturation),
-      slider("3D opacity", "segmentation", "objectAlpha", g.objectAlpha),
-      check("Load meshes", "segmentation", "meshes", g.meshes),
-      check("Highlight on hover", "segmentation", "hoverHighlight", g.hoverHighlight),
-      check("Hide segment ID 0", "segmentation", "hideSegmentZero", g.hideSegmentZero),
-      check("Ignore segment interactions", "segmentation", "ignoreSegmentInteractions", !!g.ignoreSegmentInteractions),
       choice("Resolution (slice)", "segmentation", "sliceResolution", g.sliceResolution || 1,
-        [[1, "full"], [2, "1/2"], [4, "1/4"], [8, "1/8"]]));
+        [[1, "full"], [2, "1/2"], [4, "1/4"], [8, "1/8"]]),
+      el("div", { class: "sec" }, "3D Visualization"),
+      choice("Resolution (mesh)", "segmentation", "meshResolution", g.meshResolution || "full",
+        [["full", "full"], ["coarse", "coarse"]]),
+      slider("Opacity (3d)", "segmentation", "objectAlpha", g.objectAlpha),
+      check("Load layer meshes", "segmentation", "meshes", g.meshes),
+      el("div", { class: "sec" }, "Segment Selection"),
+      check("Ignore segment interactions", "segmentation", "ignoreSegmentInteractions", !!g.ignoreSegmentInteractions),
+      check("Hide segment ID 0", "segmentation", "hideSegmentZero", g.hideSegmentZero),
+      check("Highlight on hover", "segmentation", "hoverHighlight", g.hoverHighlight));
     const add = el("input", { class: "text", placeholder: "Enter segment IDs", spellcheck: "false" });
     const doAdd = () => { const ids = add.value.split(/[^0-9]+/).filter(Boolean); if (ids.length) cmd("add_segments", { ids }); add.value = ""; };
     add.addEventListener("keydown", (e) => { if (e.key === "Enter") doAdd(); });
@@ -467,6 +472,13 @@ function buildSidePanel() {
       list.append(el("div", { class: "seg" }, cb, col, id, el("button", { class: "rm", title: "Remove", onclick: () => cmd("remove_segment", { id: x.id }) }, "×")));
     }
     body.append(list);
+    // FlyWire's collapsed "Omni Segment Info": per-segment metadata that only
+    // Omni-exported sources carry; none is loaded here.
+    const omni = el("details", { class: "omni" }, el("summary", { class: "sec" }, "Omni Segment Info"),
+      el("div", { class: "hint" }, "No Omni segment metadata is loaded for this layer."));
+    omni.open = omniOpen;
+    omni.addEventListener("toggle", () => { omniOpen = omni.open; });
+    body.append(omni);
   } else if (spTab === "Graph") {
     renderGraphTab(body);
   } else {
@@ -495,6 +507,7 @@ function nm2vox(nm) { return nm.map((v, i) => Math.floor(v / ui.voxel[i])); }
 
 let timeDraft = "";
 let annTag = "";          // Annotations tab: list filter by tag
+let omniOpen = false;     // Rendering tab: Omni Segment Info expanded
 
 function renderGraphTab(body) {
   const pr = ui.proofread;

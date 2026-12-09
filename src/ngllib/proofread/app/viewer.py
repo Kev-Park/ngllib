@@ -97,7 +97,7 @@ def default_settings() -> dict[str, Any]:
                          "hideSegmentZero": True, "hoverHighlight": True,
                          "colorSeed": 0, "segmentColors": {}, "multicutOpacity": 0.3,
                          "ignoreSegmentInteractions": False, "sliceResolution": 1,
-                         "pathColor": "#ffff00", "pathPrecision": False},
+                         "pathColor": "#ffff00", "pathPrecision": False, "meshResolution": "full"},
         # FlyWire defaults: unfilled yellow points, no segment linking.
         "annotation": {"fillOpacity": 0.0, "color": "#ffff00", "selectSegmentsOnImport": False,
                        "bracketShowsSegmentation": False, "selectionShowsSegmentation": False},
@@ -1263,6 +1263,14 @@ class Viewer:
                 cfg[key] = bool(value)
             elif key == "sliceResolution" and value in (1, 2, 4, 8):
                 cfg[key] = int(value)
+            elif key == "meshResolution" and value in ("full", "coarse"):
+                cfg[key] = value
+                if value == "coarse" and self.gl is not None:
+                    # Swap resident full meshes for the coarse level.
+                    for mid in self._draw_ids()[0]:
+                        if (not self.edits.is_local(int(mid)) and self.gl.has_mesh(mid)
+                                and mid not in self._mesh_coarse):
+                            self._submit_mesh(mid, force=True)
             elif key == "pathColor" and _is_hex(value):
                 cfg[key] = value
         elif layer == "annotation":
@@ -1485,12 +1493,13 @@ class Viewer:
         for mid in self._mesh_ids(root):
             self._submit_mesh(mid)
 
-    def _submit_mesh(self, mid: str) -> None:
+    def _submit_mesh(self, mid: str, force: bool = False) -> None:
         from ...simulator.em import worker_mesh, worker_mesh_parts
 
-        if self.gl is None:
+        if self.gl is None or mid in self._mesh_futs:
             return
-        if mid in self._mesh_futs or (self.gl.has_mesh(mid) and mid not in self._mesh_coarse):
+        coarse_only = self.state["settings"]["segmentation"].get("meshResolution") == "coarse"
+        if self.gl.has_mesh(mid) and not force and (mid not in self._mesh_coarse or coarse_only):
             return
         if time.monotonic() - self._mesh_failed.get(mid, -1e9) < 30:
             return
@@ -1502,7 +1511,7 @@ class Viewer:
             fut = self._mesh_pool.submit(worker_mesh_parts, self.source, parts["roots"], parts["l2"], 0)
             self._mesh_futs[mid] = (0, fut)
             return
-        lod = 0 if mid in self._mesh_coarse else 1
+        lod = 1 if coarse_only or mid not in self._mesh_coarse else 0
         self._mesh_futs[mid] = (lod, self._mesh_pool.submit(worker_mesh, self.source, mid, lod))
 
     def _refresh_mesh(self, root) -> None:
@@ -1512,7 +1521,7 @@ class Viewer:
                 fut[1].cancel()
             self._mesh_failed.pop(mid, None)
             self._mesh_coarse.add(mid)       # forces a full-resolution refetch
-            self._submit_mesh(mid)
+            self._submit_mesh(mid, force=True)
         self._set_status(f"Refreshing mesh of {root}.")
 
     def _poll_meshes(self) -> bool:
@@ -2106,6 +2115,7 @@ class Viewer:
             "gl_error": self.gl_error,
             "oblique": self.oblique(),
             "loading": {"tiles": self.tiles.pending(), "meshes": len(self._mesh_futs),
-                        "tile_errors": self.tiles.failures, "last_error": self.tiles.last_error},
+                        "tile_errors": self.tiles.failures, "last_error": self.tiles.last_error,
+                        "coarse_meshes": sum(1 for m in self._draw_ids()[0] if m in self._mesh_coarse)},
             "state": self._snapshot(),
         }

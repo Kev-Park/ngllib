@@ -327,3 +327,33 @@ def test_integer_blend_matches_float_blend():
     assert got.dtype == np.uint8 and got.shape == gray.shape + (3,)
     assert np.abs(got.astype(np.float64) - want).max() < 3.0
     assert np.array_equal(_blend(gray.ravel(), gidx.ravel(), premul, alpha), got.reshape(-1, 3))
+
+
+def test_mesh_resolution_setting_picks_the_level():
+    from types import SimpleNamespace
+
+    v = bare_viewer()
+    calls = []
+    resident = set()
+    v.gl = SimpleNamespace(has_mesh=lambda m: m in resident)
+    v._mesh_pool = SimpleNamespace(submit=lambda fn, src, mid, lod: calls.append((mid, lod)) or object())
+    v.edits = SimpleNamespace(is_local=lambda s: False)
+    v.source = None
+    v._mesh_futs, v._mesh_failed, v._mesh_coarse = {}, {}, set()
+
+    def submit(mid, force=False):
+        v._mesh_futs.clear()
+        calls.clear()
+        v._submit_mesh(mid, force=force)
+        return calls[0][1] if calls else None
+    seg = v.state["settings"]["segmentation"]
+    assert submit("5") == 1                      # first fetch: coarse level
+    resident.add("5")
+    v._mesh_coarse.add("5")
+    assert submit("5") == 0                      # then upgraded to full
+    seg["meshResolution"] = "coarse"
+    assert submit("5") is None                   # coarse-only: the coarse mesh stays
+    v._mesh_coarse.discard("5")
+    assert submit("5", force=True) == 1          # a resident full mesh is swapped down
+    seg["meshResolution"] = "full"
+    assert submit("5") is None                   # full and resident: nothing to do
