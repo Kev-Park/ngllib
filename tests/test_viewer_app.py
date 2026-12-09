@@ -1,0 +1,236 @@
+"""Unit tests of the proofreading viewer's pure parts (no GPU, no network)."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import math
+import os
+import socket
+import struct
+import threading
+
+import numpy as np
+import pytest
+
+from ngllib.proofread.app import slices
+from ngllib.proofread.app.server import App, Server, WebSocket, make_handler
+from ngllib.proofread.app.slices import AXES, Scale, tile_shape
+from ngllib.proofread.app.viewer import Pane, Viewer, quat_mat, snap_quat
+
+
+# ---------------------------------------------------------------- tiles
+
+class FakeVolume:
+    """CloudVolume-like slicing over a known array: value = x*1e6 + y*1e3 + z."""
+
+    def __getitem__(self, sl):
+        xs, ys, zs = (np.arange(s.start, s.stop) for s in sl)
+        a = xs[:, None, None] * 1_000_000 + ys[None, :, None] * 1_000 + zs[None, None, :]
+        return a[..., None].astype(np.uint64)
+
+
+@pytest.mark.parametrize("axis", ["xy", "xz", "yz"])
+def test_fetch_tile_rows_are_v_cols_are_u(monkeypatch, axis):
+    monkeypatch.setattr(slices, "_volume", lambda url, kind, mip: FakeVolume())
+    u, v, w = AXES[axis]
+    pal, idx = slices.fetch_tile("x", "segmentation", 0, axis, 7, 1, 2, (4, 3))
+    ids = pal[idx]
+    assert ids.shape == (3, 4)                     # rows = v, cols = u
+    for r in range(3):
+        for c in range(4):
+            xyz = [0, 0, 0]
+            xyz[u] = 1 * 4 + c
+            xyz[v] = 2 * 3 + r
+            xyz[w] = 7
+            assert ids[r, c] == xyz[0] * 1_000_000 + xyz[1] * 1_000 + xyz[2]
+
+
+def test_fetch_tile_image_is_uint8(monkeypatch):
+    class Img:
+        def __getitem__(self, sl):
+            return np.full((4, 4, 1, 1), 300, dtype=np.uint16)
+    monkeypatch.setattr(slices, "_volume", lambda url, kind, mip: Img())
+    t = slices.fetch_tile("x", "image", 1, "xy", 0, 0, 0, (4, 4))
+    assert t.dtype == np.uint8 and t.max() == 255
+
+
+def test_tile_shape_keeps_nm_extent_square():
+    assert tile_shape((8, 8, 40), 0, 1) == (256, 256)
+    su, sv = tile_shape((8, 8, 40), 0, 2)
+    assert su == 256 and abs(sv * 40 - 256 * 8) / (256 * 8) < 0.5
+
+
+class FakeFuture:
+    def __init__(self, value):
+        self.value = value
+
+    def done(self):
+        return True
+
+    def cancelled(self):
+        return False
+
+    def cancel(self):
+        return False
+
+    def result(self):
+        return self.value
+
+
+class FakePool:
+    def __init__(self):
+        self.calls = []
+
+    def submit(self, fn, *args):
+        self.calls.append(args)
+        return FakeFuture(np.zeros((2, 2), np.uint8))
+
+
+def test_tile_cache_caps_inflight_and_evicts():
+    pool = FakePool()
+    cache = slices.TileCache(pool, {"image": ("u", "image")}, budget_bytes=4 * 3, max_inflight=2)
+    keys = [("image", 0, "xy", 0, i, 0, (2, 2)) for i in range(5)]
+    cache.want(keys)
+    assert len(pool.calls) == 2
+    assert len(cache.poll()) == 2
+    cache.want(keys)
+    cache.poll()
+    assert cache._bytes <= 12 and sum(cache.has(k) for k in keys) == 3
+
+
+# ---------------------------------------------------------------- viewer geometry
+
+def bare_viewer():
+    v = Viewer.__new__(Viewer)
+    v.voxel_nm = np.array([4.0, 4.0, 40.0])
+    v.canonical_nm = 4.0
+    v.state = {"position": [1000.5, 2000.5, 30.5], "crossSectionScale": 1.7}
+    v._mip_offset = {"image": 1, "segmentation": 0}
+    v.scales = {"image": [Scale((8.0, 8.0, 40.0), (0, 0, 0), (10 ** 6, 10 ** 6, 10 ** 4)),
+                          Scale((16.0, 16.0, 40.0), (0, 0, 0), (10 ** 6, 10 ** 6, 10 ** 4))]}
+    return v
+
+
+@pytest.mark.parametrize("axis", ["xy", "xz", "yz"])
+def test_plan_covers_every_pixel_once(axis):
+    v = bare_viewer()
+    pane = Pane(axis)
+    pane.css = (333, 211)
+    W, H = pane.px
+    cover = np.zeros((H, W), int)
+    plan, shp = v._plan("image", 0, pane, v.pos_nm(), W, H)
+    for key, rr, cc, lv, lu in plan:
+        cover[rr, cc] += 1
+        assert key[1] == 1                       # level 0 of the image is mip 1
+        assert lv.min() >= 0 and lv.max() < shp[1] and lu.min() >= 0 and lu.max() < shp[0]
+    assert (cover == 1).all()
+
+
+def test_level_choice_has_a_voxel_per_pixel():
+    v = bare_viewer()
+    pane = Pane("xy")
+    v.state["crossSectionScale"] = 2.0          # 8 nm per px -> the 8 nm scale
+    assert v._level("image", pane) == 0
+    v.state["crossSectionScale"] = 5.0          # 20 nm per px -> 16 nm
+    assert v._level("image", pane) == 1
+
+
+def test_slice_world_round_trip():
+    v = bare_viewer()
+    pane = Pane("xz")
+    pane.css = (400, 300)
+    p = v.slice_world_nm(pane, 200, 150)
+    assert np.allclose(p, v.pos_nm())
+    q = v.slice_world_nm(pane, 210, 150)
+    assert math.isclose(q[0] - p[0], 10 * 1.7 * 4.0)
+
+
+def test_snap_quat_is_axis_aligned():
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        q = rng.normal(size=4)
+        m = quat_mat(snap_quat(list(q / np.linalg.norm(q))))
+        assert np.allclose(np.abs(m).sum(axis=0), 1, atol=1e-6)
+        assert np.isclose(np.linalg.det(m), 1, atol=1e-6)
+
+
+# ---------------------------------------------------------------- server
+
+def _masked(opcode, payload, fin=True):
+    mask = os.urandom(4)
+    n = len(payload)
+    head = bytes([(0x80 if fin else 0) | opcode])
+    if n < 126:
+        head += bytes([0x80 | n])
+    elif n < 65536:
+        head += bytes([0x80 | 126]) + struct.pack("!H", n)
+    else:
+        head += bytes([0x80 | 127]) + struct.pack("!Q", n)
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+def test_websocket_messages_both_ways():
+    a, b = socket.socketpair()
+    ws = WebSocket(a, a.makefile("rb"))
+    big = os.urandom(70000)
+    b.sendall(_masked(0x1, b"hello") + _masked(0x2, big)
+              + _masked(0x1, b"frag", fin=False) + _masked(0x0, b"ment") + _masked(0x8, b"\x03\xe8"))
+    assert ws.recv() == "hello"
+    assert ws.recv() == big
+    assert ws.recv() == "fragment"
+    assert ws.recv() is None and ws.closed
+    assert b.recv(4, socket.MSG_WAITALL) == b"\x88\x02\x03\xe8"     # close echoed
+    out = WebSocket(a, a.makefile("rb"))
+    out.send_binary(b"x" * 300)
+    f = b.recv(4 + 300, socket.MSG_WAITALL)
+    assert f[0] == 0x82 and f[1] == 126 and struct.unpack("!H", f[2:4])[0] == 300
+
+
+@pytest.fixture
+def server():
+    app = App({})
+    srv = Server(("127.0.0.1", 0), make_handler(app))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv, app
+    srv.shutdown()
+
+
+def _ws_handshake(port, host, origin):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.putrequest("GET", "/ws", skip_host=True)
+    c.putheader("Host", host)
+    c.putheader("Upgrade", "websocket")
+    c.putheader("Connection", "Upgrade")
+    c.putheader("Sec-WebSocket-Key", base64.b64encode(os.urandom(16)).decode())
+    c.putheader("Sec-WebSocket-Version", "13")
+    if origin:
+        c.putheader("Origin", origin)
+    c.endheaders()
+    return c.getresponse().status
+
+
+def test_server_serves_the_page_and_guards_the_socket(server):
+    srv, app = server
+    port = srv.server_address[1]
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request("GET", "/")
+    r = c.getresponse()
+    assert r.status == 200 and b"app.js" in r.read()
+    c.request("GET", "/../server.py")
+    assert c.getresponse().status == 404
+    host = f"127.0.0.1:{port}"
+    assert _ws_handshake(port, host, f"http://{host}") == 101
+    assert _ws_handshake(port, host, "http://evil.example") == 403
+    # DNS rebinding: a hostile name pointed at 127.0.0.1 is same-origin with itself
+    assert _ws_handshake(port, f"evil.example:{port}", f"http://evil.example:{port}") == 403
+    app.allowed_hosts = {"lab-pc"}
+    assert _ws_handshake(port, f"lab-pc:{port}", f"http://lab-pc:{port}") == 101
+
+
+def test_server_health_without_a_viewer(server):
+    srv, _ = server
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+    c.request("GET", "/api/health")
+    assert json.loads(c.getresponse().read())["ok"] is False

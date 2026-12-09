@@ -70,11 +70,14 @@ def projection_camera(
     width: int,
     height: int,
     relative_depth_range: float = 10.0,
+    orthographic: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(view, projection) matrices for NG's perspective pane.
 
     position: orbit target in canonical space (see module docstring).
     orientation_quat: NG projectionOrientation [x, y, z, w].
+    orthographic: NG's `o` toggle -- the same view, with the box the
+    perspective frustum has at the orbit target (height projectionScale).
     Returns float64 4x4 matrices; multiply projection @ view for clip space.
     """
     fovy = math.pi / 4.0
@@ -94,5 +97,16 @@ def projection_camera(
     inv_view = inv_view @ flip @ step_back
 
     view = np.linalg.inv(inv_view)
+    if orthographic:
+        # View space is zoom-scaled, so the target plane's half-height is 1/f.
+        a, aspect = 1.0 / f, width / height
+        lo, hi = 1.0 - rdr, 1.0 + rdr
+        proj = np.zeros((4, 4))
+        proj[0, 0] = 1.0 / (a * aspect)
+        proj[1, 1] = 1.0 / a
+        proj[2, 2] = -2.0 / (hi - lo)
+        proj[2, 3] = -(hi + lo) / (hi - lo)
+        proj[3, 3] = 1.0
+        return view, proj
     proj = _perspective(fovy, width / height, near, far)
     return view, proj

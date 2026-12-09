@@ -96,7 +96,7 @@ def default_settings() -> dict[str, Any]:
                          "saturation": 1.0, "objectAlpha": 1.0, "meshes": True,
                          "hideSegmentZero": True, "hoverHighlight": True,
                          "colorSeed": 0, "segmentColors": {}, "multicutOpacity": 0.3},
-        "showSlices": True, "showAxisLines": True, "showScaleBar": True,
+        "showSlices": True, "showAxisLines": True, "showScaleBar": True, "orthographic": False,
     }
 
 
@@ -335,6 +335,7 @@ class Viewer:
         self._tile_roots: dict = {}       # seg tile key -> (edits version, roots)
         self._roots_pending: dict = {}    # seg tile key -> mapping future
         self._busy: str | None = None
+        self._loading = None
         self.deleted_layers: list[str] = []
         self._record("start", dataset=self.dataset_key, edits=self.edit_mode, state=self.state)
 
@@ -372,6 +373,10 @@ class Viewer:
                     self._set_status(f"Error: {type(e).__name__}: {e}")
             try:
                 self._poll()
+                loading = (self.tiles.pending(), len(self._mesh_futs), self.tiles.failures)
+                if loading != self._loading:
+                    self._loading = loading
+                    self._ui_dirty = True
                 now = time.monotonic()
                 if self._dirty and now - last_frame >= frame_interval:
                     self._render_dirty()
@@ -489,7 +494,12 @@ class Viewer:
                               "moved": False, "ctrl": ctrl, "shift": shift, "alt": alt}
             return
         if t == "up" and button == 0 and self._drag is not None:
-            d, self._drag = self._drag, None
+            d = self._drag
+            if d["pane"] == pane.name:
+                # The release point ends the drag even if the last move
+                # before it never arrived.
+                self._mouse_move(pane, x, y, {"buttons": 1, "shift": shift})
+            self._drag = None
             if not d["moved"] and d["pane"] == pane.name:
                 self._click(pane, x, y, d["ctrl"], d["shift"], d["alt"])
 
@@ -674,6 +684,7 @@ class Viewer:
     def _depth(self, pane: Pane, ids, include_plane: bool):
         w, h = pane.px
         self.gl.resize(w, h)
+        self.gl.orthographic = bool(self.state["settings"].get("orthographic"))
         ext = self._plane_extent() if include_plane and self.state["settings"]["showSlices"] else None
         return self.gl.pick_depth(ids, self.pos_nm(), self.state["projectionOrientation"],
                                   float(self.state["projectionScale"]) * self.canonical_nm,
@@ -865,7 +876,7 @@ class Viewer:
         elif k == "x":
             self._set_status("")
         elif k == "o":
-            self._set_status("Orthographic projection is not supported yet.")
+            self._command("toggle", {"key": "orthographic"})
         elif key.isdigit() and key != "0":
             names = ["image", "segmentation"]
             i = int(key) - 1
@@ -951,7 +962,7 @@ class Viewer:
                 st["layout"] = a["layout"]
         elif name == "toggle":
             key = a.get("key")
-            if key in ("showSlices", "showAxisLines", "showScaleBar"):
+            if key in ("showSlices", "showAxisLines", "showScaleBar", "orthographic"):
                 st["settings"][key] = not st["settings"][key]
         elif name == "layer_visible":
             layer = a.get("layer")
@@ -1472,6 +1483,7 @@ class Viewer:
     def _render_3d(self, pane: Pane) -> np.ndarray:
         w, h = pane.px
         self.gl.resize(w, h)
+        self.gl.orthographic = bool(self.state["settings"].get("orthographic"))
         ids, colors = self._draw_ids()
         cfg = self.state["settings"]
         em_tile = ext = None

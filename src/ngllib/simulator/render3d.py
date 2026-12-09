@@ -304,9 +304,12 @@ class MeshRenderer:
             [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
         ])
 
+    orthographic = False      # the interactive viewer's `o`; RL panes stay perspective
+
     def _matrices(self, position_nm, quat, zoom_nm):
         view, proj = projection_camera(
-            position_nm, quat, zoom_nm, self.width, self.height)
+            position_nm, quat, zoom_nm, self.width, self.height,
+            orthographic=self.orthographic)
         return view, proj
 
     def _draw_plane(self, mvp_b, pos, em_tile, em_extent_nm, lfac):

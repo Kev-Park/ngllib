@@ -124,29 +124,35 @@ new ResizeObserver(() => sendResize()).observe($("panels"));
 
 function mods(e) { return { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey, alt: e.altKey }; }
 
+// Moves are coalesced to one message per animation frame; every other event
+// flushes the pending move first, so the engine sees input in order.
+function flushMove() { if (pendingMove) { const m = pendingMove; pendingMove = null; send(m); } }
+
 function attachInput(name, canvas) {
   const pos = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   canvas.addEventListener("pointerdown", (e) => {
+    flushMove();
     canvas.setPointerCapture(e.pointerId);
     canvas.focus({ preventScroll: true });
     send({ t: "down", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
     e.preventDefault();
   });
   canvas.addEventListener("pointerup", (e) => {
+    flushMove();
     send({ t: "up", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
   });
   canvas.addEventListener("pointermove", (e) => {
     hoverPane = name;
-    // Coalesced to one message per animation frame.
     const first = pendingMove === null;
     pendingMove = { t: "move", pane: name, buttons: e.buttons, ...pos(e), ...mods(e) };
-    if (first) requestAnimationFrame(() => { if (pendingMove) send(pendingMove); pendingMove = null; });
+    if (first) requestAnimationFrame(flushMove);
   });
-  canvas.addEventListener("pointerleave", () => send({ t: "leave", pane: name }));
-  canvas.addEventListener("dblclick", (e) => { send({ t: "dblclick", pane: name, ...pos(e), ...mods(e) }); e.preventDefault(); });
+  canvas.addEventListener("pointerleave", () => { flushMove(); send({ t: "leave", pane: name }); });
+  canvas.addEventListener("dblclick", (e) => { flushMove(); send({ t: "dblclick", pane: name, ...pos(e), ...mods(e) }); e.preventDefault(); });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
+    flushMove();
     send({ t: "wheel", pane: name, dy: e.deltaY, ...pos(e), ...mods(e) });
   }, { passive: false });
 }
@@ -167,6 +173,7 @@ document.addEventListener("keydown", (e) => {
   if (ctrl && e.shiftKey && k === "j") { showJSON(); e.preventDefault(); return; }
   if (ctrl && !["z", "s", "=", "+", "-", "_", "x"].includes(k)) return;   // leave browser shortcuts alone
   if (["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.code) || ctrl) e.preventDefault();
+  flushMove();
   send({ t: "key", key: e.key, code: e.code, ...mods(e) });
 });
 
@@ -482,7 +489,8 @@ $("dialog-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $
 
 const KEYS = [
   ["Global", [["Ctrl+Z / Ctrl+Shift+Z", "Undo / redo (viewer state)"], ["l", "Recolor segments"], ["Ctrl+Shift+X", "Clear segments"],
-    ["s", "Toggle slices in 3D"], ["b", "Toggle scale bar"], ["a", "Toggle axis lines"], ["1 – 9", "Toggle layer visibility"],
+    ["s", "Toggle slices in 3D"], ["b", "Toggle scale bar"], ["a", "Toggle axis lines"], ["o", "Toggle orthographic 3D projection"],
+    ["1 – 9", "Toggle layer visibility"],
     ["h", "Help"], ["Space / Shift+Space", "Cycle layout"], ["g", "Switch multicut group"], ["i / u", "Segmentation opacity − / +"],
     ["x", "Dismiss status message"], ["Ctrl+Shift+J", "Show JSON state"]]],
   ["All data panels", [["Arrow keys", "x / y ± 1"], [", / .", "z ∓ 1 (Shift ×10)"], ["z", "Snap 3D orientation"],

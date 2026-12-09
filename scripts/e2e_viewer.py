@@ -262,6 +262,13 @@ def main():
         wait(lambda: ui()["settings"]["showSlices"] != sl, 5)
         check("'s' toggles slices", ui()["settings"]["showSlices"] != sl)
         page.keyboard.press("s")
+        s0 = seq("3d")
+        page.keyboard.press("o")
+        ok = wait(lambda: ui()["settings"].get("orthographic") and seq("3d") > s0, 5)
+        check("'o' toggles the orthographic 3D view", bool(ok))
+        settle("3d")
+        shot("orthographic")
+        page.keyboard.press("o")
         page.keyboard.press("Space")
         ok = wait(lambda: page.locator(".pane").count() == 4, 5)
         check("space cycles to the 4panel layout", ok, layout=ui().get("layout"))
@@ -291,13 +298,10 @@ def main():
         wait(lambda: "deactivated" in status(), 5)
         check("'m' again cancels", "deactivated" in status(), status=status())
 
-        sel = [s["id"] for s in ui()["segments"] if s["visible"]]
-        a_root = sel[0] if sel else None
-        pts_a = roots.get(a_root, [])
-        others = [r for r in roots if r != a_root and len(roots[r]) >= 1]
-        if pts_a and others:
-            b_root = max(others, key=lambda r: len(roots[r]))
-            xa, ya, _ = pts_a[0]
+        ranked = sorted(roots, key=lambda r: -len(roots[r]))
+        if len(ranked) >= 2:
+            a_root, b_root = ranked[0], ranked[1]
+            xa, ya, _ = roots[a_root][0]
             xb, yb, _ = roots[b_root][0]
             page.keyboard.press("m")
             page.mouse.click(xa, ya)
@@ -324,9 +328,11 @@ def main():
             check("merge: found two segments to merge", False, roots=len(roots))
 
         # ---------------------------------------------------------- multicut
-        sel = [s["id"] for s in ui()["segments"] if s["visible"]]
-        root = sel[0] if sel else None
+        root = ranked[0] if ranked else None
         mpts = roots.get(root, [])
+        if root and root not in [s["id"] for s in ui()["segments"] if s["visible"]]:
+            page.mouse.dblclick(mpts[0][0], mpts[0][1])     # multicut points must be on a selected segment
+            wait(lambda: root in [s["id"] for s in ui()["segments"] if s["visible"]], 5)
         far = None
         if len(mpts) >= 2:
             far = max(((p, q) for i, p in enumerate(mpts) for q in mpts[i + 1:]),
