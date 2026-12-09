@@ -476,6 +476,7 @@ function buildSidePanel() {
 function nm2vox(nm) { return nm.map((v, i) => Math.floor(v / ui.voxel[i])); }
 
 let timeDraft = "";
+let annTag = "";          // Annotations tab: list filter by tag
 
 function renderGraphTab(body) {
   const pr = ui.proofread;
@@ -539,29 +540,53 @@ function renderAnnotationsTab(body) {
   const file = el("input", { type: "file", accept: ".csv,text/csv", class: "hidden" });
   file.addEventListener("change", async () => {
     const text = await file.files[0].text();
-    // x,y,z[,segment ids separated by spaces]; a header row is skipped
-    const points = text.split(/\r?\n/).map((l) => l.split(/[,;\t]/))
-      .filter((r) => r.length >= 3 && r.slice(0, 3).every((v) => v.trim() !== "" && Number.isFinite(+v)))
-      .map((r) => [+r[0], +r[1], +r[2], ...(r[3] || "").trim().split(/\s+/).filter((x) => /^\d+$/.test(x))]);
-    cmd("import_annotations", { points });
+    // x,y,z[,segment ids separated by spaces[,tags separated by spaces]]; a header row is skipped
+    const rows = text.split(/\r?\n/).map((l) => l.split(/[,;\t]/))
+      .filter((r) => r.length >= 3 && r.slice(0, 3).every((v) => v.trim() !== "" && Number.isFinite(+v)));
+    const points = rows.map((r) => [+r[0], +r[1], +r[2], ...(r[3] || "").trim().split(/\s+/).filter((x) => /^\d+$/.test(x))]);
+    const tags = rows.map((r) => (r[4] || "").trim().split(/\s+/).filter(Boolean));
+    cmd("import_annotations", { points, tags });
   });
+  body.append(el("div", { class: "sec" }, "Visualization"),
+    slider("Fill opacity", "annotation", "fillOpacity", A.fillOpacity ?? 0),
+    check("Bracket shortcuts show segmentation", "annotation", "bracketShowsSegmentation", !!A.bracketShowsSegmentation),
+    check("Annotation selection shows segmentation", "annotation", "selectionShowsSegmentation", !!A.selectionShowsSegmentation));
+  const tags = [...new Set(anns.flatMap((a) => a.tags || []))].sort();
+  if (annTag && !tags.includes(annTag)) annTag = "";
+  const tagSel = el("select", { title: "Filter annotation list by tag", onchange: () => { annTag = tagSel.value; renderSidePanel(true); } },
+    el("option", { value: "" }, "View all"), ...tags.map((t) => el("option", { value: t }, t)));
+  tagSel.value = annTag;
+  body.append(el("div", { class: "row" }, el("label", {}, "Filter annotation list by tag:"), tagSel));
   body.append(el("div", { class: "sec" }, "Annotations"),
     el("div", { class: "btnrow" },
       btn("• Point", "Point tool (then Ctrl+click)", () => cmd("annotation_tool"), armed ? "armed" : ""),
       btn("Export CSV", "Download the annotations", () => {
-        const rows = ["x,y,z,segments"].concat((ui.annotations || []).map((a) => `${a.point.map((v) => Math.floor(v)).join(",")},${(a.segments || []).join(" ")}`));
+        const rows = ["x,y,z,segments,tags"].concat((ui.annotations || []).map((a) =>
+          `${a.point.map((v) => Math.floor(v)).join(",")},${(a.segments || []).join(" ")},${(a.tags || []).join(" ")}`));
         download(new Blob([rows.join("\n")], { type: "text/csv" }), "annotations.csv");
       }),
-      btn("Import CSV", "Load points from a CSV (x,y,z in voxels)", () => file.click())), file);
-  body.append(slider("Fill opacity", "annotation", "fillOpacity", A.fillOpacity ?? 1),
-    check("Select segments on import", "annotation", "selectSegmentsOnImport", !!A.selectSegmentsOnImport));
+      btn("Import CSV", "Load points from a CSV (x,y,z in voxels)", () => file.click())), file,
+    check("Select segments on import", "annotation", "selectSegmentsOnImport", !!A.selectSegmentsOnImport),
+    el("div", { class: "row" }, el("input", { type: "color", class: "swatch", value: A.color || "#ffff00", title: "Annotation colour",
+      onchange: (e) => cmd("set", { layer: "annotation", key: "color", value: e.target.value }) })));
+  const sel = anns[ui.selected_annotation];
+  if (sel) {
+    const idx = ui.selected_annotation;
+    const ti = el("input", { class: "text", placeholder: "Tags (comma separated)", spellcheck: "false" });
+    ti.value = (sel.tags || []).join(", ");
+    const save = () => cmd("annotation_tags", { index: idx, tags: ti.value.split(",") });
+    ti.addEventListener("keydown", (e) => { if (e.key === "Enter") { save(); ti.blur(); } });
+    ti.addEventListener("change", save);
+    body.append(el("div", { class: "row" }, el("label", {}, `Annotation ${idx + 1} tags`), ti));
+  }
   const list = el("div");
   anns.forEach((a, i) => {
-    const row = el("div", { class: "ann" + (i === ui.selected_annotation ? " sel" : ""), title: "Click to move here" },
+    if (annTag && !(a.tags || []).includes(annTag)) return;
+    const row = el("div", { class: "ann" + (i === ui.selected_annotation ? " sel" : ""), title: "Click to select and move here" },
       el("span", {}, `${i + 1}.`), el("span", {}, a.point.map((v) => Math.floor(v)).join(", ")),
-      el("span", { class: "dim" }, (a.segments || []).join(" ")),
+      el("span", { class: "dim" }, [...(a.segments || []), ...(a.tags || []).map((t) => "#" + t)].join(" ")),
       el("button", { class: "rm icon small", title: "Delete", onclick: (e) => { e.stopPropagation(); cmd("delete_annotation", { index: i }); } }, "×"));
-    row.addEventListener("click", () => cmd("set_position", { position: a.point }));
+    row.addEventListener("click", () => cmd("select_annotation", { index: i }));
     list.append(row);
   });
   body.append(list);
@@ -598,22 +623,22 @@ const KEYS = [
     ["m", "Two-point merge mode"], ["Ctrl+M", "Merge selected (refused: graph layers merge two points)"], ["c", "Two-point cut mode"], ["Ctrl+S", "Shatter (show supervoxels)"],
     ["Wheel", "z ± 1 (Shift ×10, Ctrl+Shift ×100); zoom in 3D"], ["Ctrl+wheel", "Zoom"], ["Double click", "Select / deselect segment"],
     ["Ctrl+click", "Place a point for the armed tool (multicut, find path, annotation)"],
-    ["Right click", "Move to mouse position"], ["Ctrl+right click", "Select annotation"],
+    ["Right click", "Move to mouse position"], ["Ctrl+right click", "Select annotation"], ["[ / ]", "Previous / next annotation"],
     ["Alt+drag", "Move annotation"], ["Ctrl+Alt+right click", "Delete annotation"],
     ["Ctrl+Shift+click", "Refresh mesh"], ["Esc", "Cancel tool"]]],
   ["Slice view", [["Drag", "Translate"], ["Shift+drag", "Rotate"]]],
   ["Perspective view", [["Drag", "Rotate"], ["Shift+drag", "Translate"]]],
 ];
 
-// Statistics (``): loading and render timings, as Neuroglancer's statistics panel.
+// Statistics (\): loading and render timings, as Neuroglancer's statistics panel.
 let statsOn = false;
 function toggleStats() { statsOn = !statsOn; $("stats").classList.toggle("hidden", !statsOn); if (ui) renderStats(); }
 function renderStats() {
   if (!statsOn || !ui) return;
   const L = ui.loading || {};
   const rows = [["GL", ui.gl || "none (2D only)"], ["tiles loading", L.tiles ?? 0], ["meshes loading", L.meshes ?? 0],
-    ["tile failures", L.failures ?? 0], ...Object.entries(ui.render_ms || {}).map(([k, v]) => [`render `, `${v} ms`])];
-  197609"stats").replaceChildren(...rows.map(([k, v]) => el("div", {}, el("span", { class: "k" }, k), " ", String(v))));
+    ["tile failures", L.failures ?? 0], ...Object.entries(ui.render_ms || {}).map(([k, v]) => [`render ${k}`, `${v} ms`])];
+  $("stats").replaceChildren(...rows.map(([k, v]) => el("div", {}, el("span", { class: "k" }, k), " ", String(v))));
 }
 
 function showHelp() {

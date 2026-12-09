@@ -17,7 +17,7 @@ import pytest
 from ngllib.proofread.app import slices
 from ngllib.proofread.app.server import App, Server, WebSocket, make_handler
 from ngllib.proofread.app.slices import AXES, Scale, tile_shape
-from ngllib.proofread.app.viewer import Pane, Viewer, quat_axis, quat_mat, snap_quat
+from ngllib.proofread.app.viewer import Pane, Viewer, default_settings, quat_axis, quat_mat, snap_quat
 
 
 # ---------------------------------------------------------------- tiles
@@ -106,7 +106,8 @@ def bare_viewer():
     v = Viewer.__new__(Viewer)
     v.voxel_nm = np.array([4.0, 4.0, 40.0])
     v.canonical_nm = 4.0
-    v.state = {"position": [1000.5, 2000.5, 30.5], "crossSectionScale": 1.7}
+    v.state = {"position": [1000.5, 2000.5, 30.5], "crossSectionScale": 1.7,
+               "settings": default_settings()}
     v._mip_offset = {"image": 1, "segmentation": 0}
     v.scales = {"image": [Scale((8.0, 8.0, 40.0), (0, 0, 0), (10 ** 6, 10 ** 6, 10 ** 4)),
                           Scale((16.0, 16.0, 40.0), (0, 0, 0), (10 ** 6, 10 ** 6, 10 ** 4))]}
@@ -301,7 +302,7 @@ def test_server_health_without_a_viewer(server):
 
 
 def test_saved_states_get_settings_added_since():
-    from ngllib.proofread.app.viewer import default_settings, merge_settings
+    from ngllib.proofread.app.viewer import merge_settings
 
     old = {"image": {"opacity": 0.5}, "segmentation": {"selectedAlpha": 0.9}, "showSlices": False}
     got = merge_settings(old)
@@ -309,3 +310,20 @@ def test_saved_states_get_settings_added_since():
     assert got["segmentation"]["selectedAlpha"] == 0.9 and got["showSlices"] is False
     assert got["segmentation"]["pathColor"] == default_settings()["segmentation"]["pathColor"]
     assert got["annotation"] == default_settings()["annotation"]
+
+
+def test_integer_blend_matches_float_blend():
+    from ngllib.proofread.app.viewer import _blend
+
+    rng = np.random.default_rng(1)
+    gray = rng.integers(0, 256, (37, 53), dtype=np.uint8)
+    rgb = [np.zeros((1, 3), np.float32), rng.uniform(0, 1, (9, 3)).astype(np.float32)]
+    alpha = [np.zeros(1, np.float32), rng.choice([0.0, 0.3, 0.5, 1.0], 9).astype(np.float32)]
+    premul = [c * (255.0 * a)[:, None] for c, a in zip(rgb, alpha)]
+    gidx = rng.integers(0, 10, gray.shape).astype(np.int32)
+    a = np.concatenate(alpha)[gidx]
+    want = np.concatenate(premul)[gidx] + (gray * (1 - a))[..., None]
+    got = _blend(gray, gidx, premul, alpha)
+    assert got.dtype == np.uint8 and got.shape == gray.shape + (3,)
+    assert np.abs(got.astype(np.float64) - want).max() <= 2.0
+    assert np.array_equal(_blend(gray.ravel(), gidx.ravel(), premul, alpha), got.reshape(-1, 3))

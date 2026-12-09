@@ -156,7 +156,8 @@ def main():
         # ---------------------------------------------------------- startup
         ok = wait(lambda: seq("xy") > 0 and seq("3d") > 0, 120)
         check("frames arrive in both panes", ok, seconds=round(time.monotonic() - t_start, 2),
-              error=(ui().get("error")), gl=ui().get("gl"))
+              error=(ui().get("error")), gl=ui().get("gl"), status=status(),
+              seq={n: seq(n) for n in ("xy", "3d")}, page_errors=page_errors[:5])
         if not ok:
             shot("startup_fail")
             raise SystemExit(1)
@@ -579,15 +580,48 @@ def main():
             wait(lambda: ui()["settings"]["annotation"]["selectSegmentsOnImport"], 5)
             csv = os.path.join(args.out, "import.csv")
             with open(csv, "w", encoding="utf-8") as f:
-                f.write("x,y,z,segments\n174300,68300,3862,720575940621039145\n")
+                f.write("x,y,z,segments,tags\n174300,68300,3862,720575940621039145,soma\n"
+                        "174400,68200,3863,,glia check\n")
             page.locator('#sp-body input[type="file"]').set_input_files(csv)
-            ok = wait(lambda: len(ui().get("annotations", [])) == 1
+            ok = wait(lambda: len(ui().get("annotations", [])) == 2
                       and "720575940621039145" in [s["id"] for s in ui()["segments"] if s["visible"]], 10)
-            check("CSV import adds the point and selects its segment", bool(ok))
+            check("CSV import adds the points and selects their segments", bool(ok),
+                  anns=ui().get("annotations"))
+            check("CSV import reads tags", [a.get("tags") for a in ui()["annotations"]] == [["soma"], ["glia", "check"]],
+                  anns=ui().get("annotations"))
+            page.locator('.row:has-text("Filter annotation list by tag") select').select_option("glia")
+            ok = wait(lambda: page.locator("#sp-body .ann").count() == 1, 5)
+            check("tag filter narrows the annotation list", bool(ok), n=page.locator("#sp-body .ann").count())
+            page.locator('.row:has-text("Filter annotation list by tag") select').select_option("")
+            page.locator('label:has-text("Bracket shortcuts show segmentation")').locator("..").locator("input").check()
+            wait(lambda: ui()["settings"]["annotation"]["bracketShowsSegmentation"], 5)
+            page.evaluate("document.activeElement && document.activeElement.blur()")
+            page.mouse.move(cx, cy)
+            shown = [s["id"] for s in ui()["segments"] if s["visible"]]
+            page.keyboard.press("BracketRight")
+            ok = wait(lambda: ui().get("selected_annotation") == 0
+                      and [s["id"] for s in ui()["segments"] if s["visible"]] == ["720575940621039145"]
+                      and abs(ui()["position"][0] - 174300) < 1, 5)
+            check("']' jumps to the first annotation and shows only its segments", bool(ok),
+                  sel=ui().get("selected_annotation"), pos=ui().get("position"),
+                  segs=[s["id"] for s in ui()["segments"] if s["visible"]])
+            page.keyboard.press("BracketRight")
+            ok = wait(lambda: ui().get("selected_annotation") == 1 and abs(ui()["position"][0] - 174400) < 1, 5)
+            page.keyboard.press("BracketLeft")
+            ok = ok and wait(lambda: ui().get("selected_annotation") == 0, 5)
+            check("'[' / ']' step through the annotations", bool(ok), sel=ui().get("selected_annotation"))
             page.locator(".ann button.rm").first.click()
-            page.locator('#sp-body .seg', has_text="720575940621039145").locator("button.rm").click()
+            wait(lambda: len(ui().get("annotations", [])) == 1, 5)
+            page.locator(".ann button.rm").first.click()
+            wait(lambda: len(ui().get("annotations", [])) == 0, 5)
             # Rendering tab: ignore segment interactions, slice resolution
             page.locator("#sp-tabs span", has_text="Rendering").click()
+            page.locator('#sp-body .seg', has_text="720575940621039145").locator("button.rm").click()
+            restore = [x for x in shown if x != "720575940621039145"]
+            if restore:                     # the bracket jump replaced the selection
+                page.locator('input[placeholder="Enter segment IDs"]').fill(" ".join(restore))
+                page.locator('input[placeholder="Enter segment IDs"]').press("Enter")
+                wait(lambda: all(x in [s["id"] for s in ui()["segments"] if s["visible"]] for x in restore), 10)
             page.locator('label:has-text("Ignore segment interactions")').locator("..").locator("input").check()
             wait(lambda: ui()["settings"]["segmentation"]["ignoreSegmentInteractions"], 5)
             n_segs = len(ui()["segments"])

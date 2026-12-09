@@ -98,7 +98,9 @@ def default_settings() -> dict[str, Any]:
                          "colorSeed": 0, "segmentColors": {}, "multicutOpacity": 0.3,
                          "ignoreSegmentInteractions": False, "sliceResolution": 1,
                          "pathColor": "#ffff00", "pathPrecision": False},
-        "annotation": {"fillOpacity": 1.0, "selectSegmentsOnImport": False},
+        # FlyWire defaults: unfilled yellow points, no segment linking.
+        "annotation": {"fillOpacity": 0.0, "color": "#ffff00", "selectSegmentsOnImport": False,
+                       "bracketShowsSegmentation": False, "selectionShowsSegmentation": False},
         "showSlices": True, "showAxisLines": True, "showScaleBar": True, "orthographic": False,
         "lightBackground": False,
     }
@@ -170,6 +172,35 @@ def snap_quat(q):
     v = [0.0, 0.0, 0.0]
     v[i] = 1.0
     return quat_axis(v, math.pi)
+
+
+def _is_hex(v) -> bool:
+    try:
+        return isinstance(v, str) and len(v) == 7 and v[0] == "#" and int(v[1:], 16) >= 0
+    except ValueError:
+        return False
+
+
+def _hex_rgb(v: str) -> tuple[int, int, int]:
+    return int(v[1:3], 16), int(v[3:5], 16), int(v[5:7], 16)
+
+
+def _dim(gray: np.ndarray, opacity) -> np.ndarray:
+    return gray if opacity == 1 else (gray * float(opacity)).astype(np.uint8)
+
+
+def _blend(gray: np.ndarray, gidx: np.ndarray, premul: list, alphas: list) -> np.ndarray:
+    """gray*(1-a) + premultiplied rgb per pixel, from palette entries gidx.
+    One packed uint32 gather (rgb + 255*(1-a)) and integer maths: the float
+    version gathered 16 bytes a pixel and was most of a drag frame."""
+    lut = np.empty((sum(len(a) for a in alphas), 4), np.uint8)
+    lut[:, :3] = np.clip(np.rint(np.concatenate(premul)), 0, 255)
+    lut[:, 3] = np.clip(np.rint(255.0 * (1 - np.concatenate(alphas))), 0, 255)
+    px = lut.view(np.uint32).ravel()[gidx].view(np.uint8).reshape(gidx.shape + (4,))
+    t = gray.astype(np.uint16) * px[..., 3] + 128
+    shade = (t + (t >> 8)) >> 8                 # round(gray * inv / 255)
+    out = px[..., :3] + shade[..., None]
+    return np.minimum(out, 255).astype(np.uint8)
 
 
 # ---------------------------------------------------------------------------
@@ -566,9 +597,7 @@ class Viewer:
                         self._set_status("Annotation deleted.")
                         self._touch()
                 elif ctrl:
-                    self._selected_annotation = ann
-                    self._ui_dirty = True
-                    self._touch([p for p in self.layout_panes if p != "3d"])
+                    self._select_annotation(ann, move=False)
                 else:
                     self._move_to(pane, x, y)
                 return
@@ -649,6 +678,24 @@ class Viewer:
             return int(self.edits.resolve([sv])[0]) or None
         self.edits.prefetch_supervoxels([sv])
         return None
+
+    def _select_annotation(self, i, move: bool = True, bracket: bool = False) -> None:
+        """Select annotation i (None clears); optionally move there and, per
+        the Annotations tab, show only its linked segments."""
+        anns = self.state.get("annotations", [])
+        if i is None or not 0 <= i < len(anns):
+            self._selected_annotation = None
+        else:
+            self._selected_annotation = i
+            a = anns[i]
+            if move:
+                self.state["position"] = [float(c) for c in a["point"]]
+            cfg = self.state["settings"]["annotation"]
+            if a.get("segments") and cfg.get(
+                    "bracketShowsSegmentation" if bracket else "selectionShowsSegmentation"):
+                self.state["segments"] = [str(s) for s in a["segments"]]
+        self._ui_dirty = True
+        self._touch()
 
     def _annotation_at(self, pane: Pane, x: float, y: float, radius: float = 8.0) -> int | None:
         """Index of the point annotation drawn nearest (x, y) in a slice pane,
@@ -1017,6 +1064,14 @@ class Viewer:
             self._set_status("")
         elif k == "o":
             self._command("toggle", {"key": "orthographic"})
+        elif key in ("[", "]") and self.state.get("annotations"):
+            n = len(self.state["annotations"])
+            cur = self._selected_annotation
+            if cur is None:
+                i = 0 if key == "]" else n - 1
+            else:
+                i = (cur + (1 if key == "]" else -1)) % n
+            self._select_annotation(i, bracket=True)
         elif key.isdigit() and key != "0":
             names = ["image", "segmentation"]
             i = int(key) - 1
@@ -1078,11 +1133,22 @@ class Viewer:
             if 0 <= i < len(st["annotations"]):
                 st["annotations"].pop(i)
                 self._selected_annotation = None
+        elif name == "select_annotation":
+            self._select_annotation(int(a.get("index", -1)))
+        elif name == "annotation_tags":
+            i = int(a.get("index", -1))
+            if 0 <= i < len(st["annotations"]):
+                tags = [str(t).strip() for t in a.get("tags", []) if str(t).strip()]
+                st["annotations"][i]["tags"] = list(dict.fromkeys(tags))
         elif name == "import_annotations":
             pick_segs = st["settings"]["annotation"].get("selectSegmentsOnImport")
-            for p in a.get("points", []):
+            tags = a.get("tags") or []
+            for j, p in enumerate(a.get("points", [])):
                 segs = [str(x) for x in (p[3:] if len(p) > 3 else []) if str(x).isdigit()]
-                st["annotations"].append({"point": [float(c) for c in p[:3]], "segments": segs})
+                ann = {"point": [float(c) for c in p[:3]], "segments": segs}
+                if j < len(tags) and tags[j]:
+                    ann["tags"] = [str(t) for t in tags[j]]
+                st["annotations"].append(ann)
                 if pick_segs:
                     for sid in segs:
                         if sid not in visible(st["segments"]):
@@ -1193,14 +1259,17 @@ class Viewer:
                 cfg[key] = bool(value)
             elif key == "sliceResolution" and value in (1, 2, 4, 8):
                 cfg[key] = int(value)
-            elif key == "pathColor" and isinstance(value, str) and len(value) == 7 and value[0] == "#":
+            elif key == "pathColor" and _is_hex(value):
                 cfg[key] = value
         elif layer == "annotation":
             cfg = self.state["settings"]["annotation"]
             if key == "fillOpacity":
                 cfg[key] = float(np.clip(float(value), 0, 1))
-            elif key == "selectSegmentsOnImport":
+            elif key in ("selectSegmentsOnImport", "bracketShowsSegmentation",
+                         "selectionShowsSegmentation"):
                 cfg[key] = bool(value)
+            elif key == "color" and _is_hex(value):
+                cfg[key] = value
 
     def _set_timestamp(self, value) -> None:
         ts = None if value in (None, "", 0) else float(value)
@@ -1674,10 +1743,10 @@ class Viewer:
             def put_image(key, data, pix, rows, cols):
                 gray[pix] = data[rows, cols]
             self._oblique_layer("image", pane, world, wants, put_image)
-        base = gray.astype(np.float32) * float(cfg["image"]["opacity"])
+        base = _dim(gray, cfg["image"]["opacity"])
         if not cfg["segmentation"]["visible"]:
             self.tiles.want(wants)
-            return np.repeat(base.astype(np.uint8).reshape(H, W, 1), 3, axis=2)
+            return np.repeat(base.reshape(H, W, 1), 3, axis=2)
         pals = self._view_pals[pane.name] = {}
         gidx = np.zeros(H * W, dtype=np.int32)
         premul, alphas, count = [np.zeros((1, 3), np.float32)], [np.zeros(1, np.float32)], [1]
@@ -1695,10 +1764,7 @@ class Viewer:
             count[0] += len(alpha)
         self._oblique_layer("segmentation", pane, world, wants, put_seg)
         self.tiles.want(wants)
-        a = np.concatenate(alphas)[gidx]
-        out = np.concatenate(premul).astype(np.float32)[gidx]
-        out += (base * (1 - a))[:, None]
-        return out.astype(np.uint8).reshape(H, W, 3)
+        return _blend(base, gidx, premul, alphas).reshape(H, W, 3)
 
     def _compose_slice(self, pane: Pane) -> np.ndarray:
         """The pane's image (H, W, 3) uint8, from whatever tiles are loaded,
@@ -1715,12 +1781,10 @@ class Viewer:
             self._draw_layer("image", pane, pos, W, H, wants, prefetch,
                              lambda rr, cc, data, lv, lu: gray.__setitem__(
                                  (rr, cc), data[np.ix_(lv, lu)]))
-        base = gray.astype(np.float32)
-        if cfg["image"]["opacity"] != 1:
-            base *= float(cfg["image"]["opacity"])
+        base = _dim(gray, cfg["image"]["opacity"])
         if not cfg["segmentation"]["visible"]:
             self.tiles.want(wants + prefetch)
-            return np.repeat(base.astype(np.uint8)[..., None], 3, axis=2)
+            return np.repeat(base[..., None], 3, axis=2)
         # Each pixel keeps the palette entry of the finest tile drawn over it
         # (coarse tiles go first); one blend at the end, so a coarse tile
         # under a fine one never tints twice. Entry 0 is transparent.
@@ -1744,11 +1808,7 @@ class Viewer:
             count[0] += len(alpha)
         self._draw_layer("segmentation", pane, pos, W, H, wants, prefetch, put, pass_key=True)
         self.tiles.want(wants + prefetch)
-        a = np.concatenate(alphas)[gidx]
-        out = np.concatenate(premul).astype(np.float32)[gidx]
-        out += (base * (1 - a))[..., None]
-        # base*(1-a) + 255*a <= 255 up to rounding, which truncation absorbs.
-        return out.astype(np.uint8)
+        return _blend(base, gidx, premul, alphas)
 
     def _draw_layer(self, layer, pane, pos, W, H, wants, prefetch, put, pass_key=False) -> None:
         nlev = len(self.scales[layer])
@@ -1851,8 +1911,11 @@ class Viewer:
                 dr.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=col, outline=outline)
         anns = self.state.get("annotations", [])
         if anns:
-            # Point annotations: yellow, filled at the Annotations tab's opacity.
-            fill = int(round(255 * float(self.state["settings"]["annotation"].get("fillOpacity", 1.0))))
+            # Point annotations: a ring in the layer colour, filled at the
+            # Annotations tab's opacity.
+            acfg = self.state["settings"]["annotation"]
+            fill = int(round(255 * float(acfg.get("fillOpacity", 0.0))))
+            col = _hex_rgb(acfg.get("color") or "#ffff00")
             ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
             od = ImageDraw.Draw(ov)
             for i, a in enumerate(anns):
@@ -1861,8 +1924,8 @@ class Viewer:
                     continue
                 sel = i == self._selected_annotation
                 r = 6 if sel else 4
-                od.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=(255, 255, 0, fill),
-                           outline=(255, 255, 255, 255) if sel else (255, 255, 0, 255))
+                od.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=(*col, fill),
+                           outline=(255, 255, 255, 255) if sel else (*col, 255), width=2)
             im = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
             dr = ImageDraw.Draw(im)
         s = self.session

@@ -27,6 +27,9 @@ jobs:
       - name: Mesa (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1-mesa-dri libgl1
+      - name: Client script parses
+        # A syntax error leaves the page blank with no server-side error.
+        run: node --check src/ngllib/proofread/app/static/app.js
       - name: Install
         run: python -m pip install -e . pytest pytest-timeout
       - name: Unit tests
