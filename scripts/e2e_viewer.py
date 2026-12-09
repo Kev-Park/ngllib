@@ -117,8 +117,12 @@ def main():
             for gy in np.linspace(0.2, 0.8, n):
                 for gx in np.linspace(0.2, 0.8, n):
                     x, y = b["x"] + gx * b["width"], b["y"] + gy * b["height"]
+                    prev = ui().get("cursor")
                     page.mouse.move(x, y)
-                    h = wait(lambda: (ui().get("hover") or None), 1.0)
+                    # hover and cursor update together; a stale snapshot still
+                    # shows the previous grid point
+                    wait(lambda: ui().get("cursor") not in (None, prev), 1.0)
+                    h = ui().get("hover")
                     if h and h.get("root"):
                         out.setdefault(h["root"], []).append((x, y, h["sv"]))
             return out
@@ -152,7 +156,7 @@ def main():
         # ---------------------------------------------------------- startup
         ok = wait(lambda: seq("xy") > 0 and seq("3d") > 0, 120)
         check("frames arrive in both panes", ok, seconds=round(time.monotonic() - t_start, 2),
-              error=(ui().get("error")))
+              error=(ui().get("error")), gl=ui().get("gl"))
         if not ok:
             shot("startup_fail")
             raise SystemExit(1)
@@ -385,7 +389,7 @@ def main():
         wait(lambda: status() == "Shatter off.", 5)
         page.locator("#controls-btn").click() if page.locator("#sidepanel.hidden").count() else None
         page.locator("#sp-tabs span", has_text="Graph").click()
-        page.locator('input[type="datetime-local"]').fill("2023-01-01T00:00:00")
+        page.locator('input[type="datetime-local"]').fill("2023-01-01T00:00")
         page.locator('button[title="View the segmentation at this time"]').click()
         ok = wait(lambda: ui().get("timestamp") and "as of" in status(), 10)
         check("Time Control views the past segmentation", bool(ok), status=status(), ts=ui().get("timestamp"))
@@ -430,6 +434,14 @@ def main():
             check("g then Ctrl+click sets a blue point", ok, status=status())
             settle("xy")
             shot("multicut_points")
+            before = stats("xy")
+            if page.locator('button[title="Split preview"]').is_enabled():
+                page.locator('button[title="Split preview"]').click()
+            ok = wait(lambda: status().startswith("Split preview:") or "failed" in status(), 120)
+            settle("xy")
+            check("Split preview tints the two pieces", ok and "illegal" not in status(),
+                  status=status(), before=before, after=stats("xy"))
+            shot("multicut_preview")
             t0 = time.monotonic()
             if page.locator('button[title="Perform Multi-Cut"]').is_enabled():
                 page.locator('button[title="Perform Multi-Cut"]').click()
@@ -464,6 +476,64 @@ def main():
             page.keyboard.press("Escape")
         else:
             check("multicut: found two points on one segment", False, points=len(mpts))
+
+        # ---------------------------------------------------------- chrome: layers, segment list, position, annotations
+        try:
+            img_tab = page.locator(".ltab", has_text="image")
+            img_tab.click()
+            ok = wait(lambda: not ui()["settings"]["image"]["visible"], 5)
+            check("clicking a layer tab hides the layer", bool(ok))
+            img_tab.click()
+            wait(lambda: ui()["settings"]["image"]["visible"], 5)
+            if not page.locator("#sidepanel.hidden").count():
+                page.locator("#sp-close").click()
+            page.locator(".ltab", has_text="segmentation").click(modifiers=["Control"])
+            ok = page.locator("#sidepanel:not(.hidden)").count() == 1
+            check("Ctrl+click on a layer tab opens its controls", ok)
+            page.locator("#sp-tabs span", has_text="Rendering").click()
+            seg_input = page.locator('input[placeholder="Enter segment IDs"]')
+            seg_input.fill("720575940621039145")
+            seg_input.press("Enter")
+            ok = wait(lambda: "720575940621039145" in [s["id"] for s in ui()["segments"]], 5)
+            check("segment IDs can be added from the list", bool(ok))
+            row = page.locator(".seg", has_text="720575940621039145")
+            row.locator('input[type="checkbox"]').uncheck()
+            ok = wait(lambda: any(s["id"] == "720575940621039145" and not s["visible"] for s in ui()["segments"]), 5)
+            check("segment checkbox hides it", bool(ok))
+            row.locator("button.rm").click()
+            ok = wait(lambda: "720575940621039145" not in [s["id"] for s in ui()["segments"]], 5)
+            check("segment x removes it", bool(ok))
+            op = page.locator('.row:has-text("Opacity (on)") input[type="range"]')
+            op.fill("0.8")
+            ok = wait(lambda: abs(ui()["settings"]["segmentation"]["selectedAlpha"] - 0.8) < 1e-6, 5)
+            check("opacity slider sets selectedAlpha", bool(ok))
+            page.locator("#pos-2").fill("3900")
+            page.locator("#pos-2").press("Enter")
+            ok = wait(lambda: int(pos()[2]) == 3900, 5)
+            check("typing a position moves there", bool(ok), z=pos()[2])
+            page.locator(".ltab", has_text="image").locator(".x").click()
+            ok = wait(lambda: "image" in ui().get("deleted", []), 5)
+            check("x deletes a layer (with Undo? toast)", bool(ok) and page.locator("#toast:not(.hidden) button").count() == 1)
+            page.locator("#toast button").click()
+            ok = wait(lambda: "image" not in ui().get("deleted", []), 5)
+            check("Undo? restores the deleted layer", bool(ok))
+            page.locator("#sp-tabs span", has_text="Annotations").click()
+            page.locator('button[title^="Point tool"]').click()
+            wait(lambda: ui().get("tool") == "annotation", 5)
+            cx, cy = center("xy")
+            page.keyboard.down("Control")
+            page.mouse.click(cx + 20, cy + 20)
+            page.keyboard.up("Control")
+            ok = wait(lambda: len(ui().get("annotations", [])) == 1, 5)
+            check("annotation tool: Ctrl+click adds a point", bool(ok))
+            with page.expect_download() as dl:
+                page.locator('button[title="Download the annotations"]').click()
+            text = open(dl.value.path(), encoding="utf-8").read()
+            check("annotations export as CSV", text.startswith("x,y,z") and len(text.splitlines()) == 2, csv=text[:120])
+            page.keyboard.press("Escape")
+        except Exception as e:  # noqa: BLE001 - record and continue
+            check("chrome section ran", False, error=f"{type(e).__name__}: {e}"[:300])
+            shot("chrome_error")
 
         # ---------------------------------------------------------- interactivity under a drag
         settle("xy")

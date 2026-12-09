@@ -156,6 +156,26 @@ def test_snap_quat_is_axis_aligned():
         assert np.isclose(np.linalg.det(m), 1, atol=1e-6)
 
 
+def test_orthographic_matches_perspective_at_the_target_plane():
+    from ngllib.simulator.camera import projection_camera
+
+    pos = np.array([1000.0, 2000.0, 3000.0])
+    q = [0.1, -0.2, 0.05, 0.97]
+    scale = 5000.0
+    r = quat_mat(q)
+    up = pos - r[:, 1] * scale / 2           # screen-up edge of the view through the target
+    for ortho in (False, True):
+        view, proj = projection_camera(pos, q, scale, 400, 300, orthographic=ortho)
+        for p, want in ((pos, 0.0), (up, 1.0)):
+            c = proj @ view @ np.append(p, 1.0)
+            assert math.isclose(c[1] / c[3], want, abs_tol=1e-6)
+    # orthographic: depth does not change the size
+    view, proj = projection_camera(pos, q, scale, 400, 300, orthographic=True)
+    behind = up + r[:, 2] * 1000.0
+    c = proj @ view @ np.append(behind, 1.0)
+    assert math.isclose(c[1] / c[3], 1.0, abs_tol=1e-6)
+
+
 # ---------------------------------------------------------------- server
 
 def _masked(opcode, payload, fin=True):

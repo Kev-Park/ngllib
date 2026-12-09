@@ -128,6 +128,16 @@ def test_split_separates_sources_from_sinks():
     assert e.resolve([S[1], S[6]]).tolist() == [R1, R1]
 
 
+def test_split_preview_shows_the_pieces_without_editing():
+    e = edits()
+    v = e.version
+    sides, illegal = e.split_preview([P(1)], [P(6)])
+    got = sides([S[i] for i in range(1, 9)]).tolist()
+    assert not illegal and got[0] == 1 and got[5] == 2
+    assert set(got[:6]) == {1, 2} and got[6:] == [0, 0]     # R2 is not part of the cut
+    assert e.version == v and e.resolve([S[1], S[6]]).tolist() == [R1, R1]
+
+
 def test_split_after_merge_restores_the_two_roots():
     e = edits()
     e.merge(P(2), P(7))

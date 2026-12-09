@@ -342,6 +342,7 @@ class Viewer:
         self._roots_pending: dict = {}    # seg tile key -> mapping future
         self._busy: str | None = None
         self._loading = None
+        self._preview = None             # (points key, edits version, sides fn, per-tile cache)
         self.perf: dict[str, float] = {}
         self.deleted_layers: list[str] = []
         self._record("start", dataset=self.dataset_key, edits=self.edit_mode, state=self.state)
@@ -1068,22 +1069,50 @@ class Viewer:
         if not red or not blue:
             self._set_status("Split preview needs at least one red and one blue point.")
             return
-        preview = getattr(self.edits, "split_preview", None)
-        if preview is None:
-            graph = getattr(self.edits, "graph", None)
-            preview = getattr(graph, "split_preview", None)
-        if preview is None:
+        local = getattr(self.edits, "split_preview", None)           # LocalEdits
+        server = getattr(getattr(self.edits, "graph", None), "split_preview", None)
+        if local is None and server is None:
             self._set_status("Split preview is not available for this dataset.")
             return
+        srcs, snks = [p.point for p in red], [p.point for p in blue]
+        key, version = self._preview_key(), getattr(self.edits, "version", 0)
 
         def job(_snap):
             try:
-                res = preview([p.point for p in red], [p.point for p in blue])
+                if local is not None:
+                    sides, illegal = local(srcs, snks)
+                else:
+                    ccs, illegal = server(srcs, snks)
+                    a, b = (np.asarray(c, dtype=np.uint64) for c in ccs[:2])
+
+                    def sides(svids, a=a, b=b):
+                        s = np.asarray(svids, dtype=np.uint64)
+                        return np.where(np.isin(s, a), 1, np.where(np.isin(s, b), 2, 0)).astype(np.uint8)
             except Exception as e:  # noqa: BLE001
                 return None, f"Split preview failed: {e}", None
-            illegal = isinstance(res, dict) and res.get("illegal_split")
-            return None, ("Split preview: illegal split." if illegal else "Split preview ready."), None
+            self._preview = (key, version, sides, {})
+            return None, ("Split preview: illegal split, the red and blue points stay connected." if illegal
+                          else "Split preview: red and blue show the two pieces."), None
         self._run_edit("Split preview", job)
+
+    def _preview_key(self):
+        red, blue = self.session.multicut.groups
+        return tuple(p.sv for p in red), tuple(p.sv for p in blue)
+
+    def _preview_sides(self, key, pal):
+        """Preview piece (0/1/2) per palette entry while the preview still
+        matches the multicut points and the segmentation."""
+        pv = self._preview
+        if pv is None:
+            return None
+        if pv[0] != self._preview_key() or pv[1] != getattr(self.edits, "version", 0):
+            self._preview = None
+            return None
+        cache = pv[3]
+        got = cache.get(key)
+        if got is None:
+            got = cache[key] = pv[2](pal)
+        return got
 
     # ------------------------------------------------------------------ viewer-state history
 
@@ -1350,9 +1379,15 @@ class Viewer:
                 rgb[m] = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
         if mc.root is not None:
             # Multicut view: surrounding segments fade; the chosen supervoxels
-            # show red / blue.
+            # show red / blue, and after a preview, the pieces they would make.
             other = roots != np.uint64(mc.root)
             alpha[other] *= cfg["multicutOpacity"]
+            sides = self._preview_sides(key, pal)
+            if sides is not None:
+                for k, col in ((1, (1.0, 0.45, 0.45)), (2, (0.45, 0.6, 1.0))):
+                    m = sides == k
+                    rgb[m] = col
+                    alpha[m] = max(sel, 0.6)
             for group, col in ((mc.groups[0], (1, 0, 0)), (mc.groups[1], (0, 0, 1))):
                 if group:
                     m = np.isin(pal, np.asarray([p.sv for p in group], dtype=np.uint64))
@@ -1593,6 +1628,7 @@ class Viewer:
             "can_undo": bool(self._history) or self._snapshot() != self._committed,
             "can_redo": bool(self._future),
             "slice_px": list(xy.px), "render_ms": dict(self.perf),
+            "gl": self.gl.ctx.info.get("GL_RENDERER"),
             "loading": {"tiles": self.tiles.pending(), "meshes": len(self._mesh_futs),
                         "tile_errors": self.tiles.failures, "last_error": self.tiles.last_error},
             "state": self._snapshot(),

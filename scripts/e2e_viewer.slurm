@@ -32,6 +32,11 @@ if [ -z "${E2E_ONLY:-}" ]; then
   PYTHONPATH=$NGLLIB/src $PY "$NGLLIB/scripts/frames_regression.py" render --out "$OUT/branch.npz" 2>&1 | grep -v UserWarning | tail -2
   $PY "$NGLLIB/scripts/frames_regression.py" compare "$OUT/main.npz" "$OUT/branch.npz"
 fi
+if [ -n "${E2E_MESA:-}" ]; then
+  # A machine without an NVIDIA driver: Mesa's software EGL (llvmpipe).
+  export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+  unset CUDA_VISIBLE_DEVICES
+fi
 echo "== end-to-end"
 PYTHONPATH=$NGLLIB/src $PY "$NGLLIB/scripts/e2e_viewer.py" --out "$OUT" ${E2E_ARGS:-} 2>&1 \
   | grep -v -E "UserWarning|placeholder"

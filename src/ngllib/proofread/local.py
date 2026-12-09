@@ -448,6 +448,41 @@ class LocalEdits:
         added = {self._new_id(): c for c in comps.values()}
         return self._apply("split", {sid: original}, added, t0)
 
+    def split_preview(self, sources: Sequence[Point], sinks: Sequence[Point]):
+        """(sides, illegal): the pieces a split would make, without making it.
+        `sides(svids)` maps supervoxels to 1 (the sources' piece), 2 (the
+        sinks' piece) or 0 (neither, or not resolvable from cache); `illegal`
+        means the cut could not separate the points."""
+        src = [int(p[0]) for p in sources]
+        snk = [int(p[0]) for p in sinks]
+        if not src or not snk:
+            raise EditError("A split needs at least one source and one sink")
+        roots = {int(r) for r in self.resolve(src + snk)}
+        if len(roots) != 1 or 0 in roots:
+            raise EditError("All split points must be on the same segment")
+        seg = self._refine(self._expand_roots(self._segment(roots.pop())), src + snk)
+        comps = self._components(seg, self._cut(seg, sources, sinks))
+        labs = self._component_of(seg, comps, src + snk)
+        src_labs, snk_labs = set(labs[:len(src)]), set(labs[len(src):])
+        side_of: dict[Node, int] = {}
+        for lab in snk_labs:
+            side_of.update((n, 2) for n in comps[lab].nodes)
+        for lab in src_labs:
+            side_of.update((n, 1) for n in comps[lab].nodes)
+        l2, base = self._l2, self._base
+
+        def sides(svids) -> np.ndarray:
+            out = np.zeros(len(svids), dtype=np.uint8)
+            for i, s in enumerate(int(v) for v in svids):
+                k = side_of.get(("sv", s))
+                if k is None and s in l2:
+                    k = side_of.get(("l2", l2[s]))
+                if k is None and s in base:
+                    k = side_of.get(("root", base[s]))
+                out[i] = k or 0
+            return out
+        return sides, bool(src_labs & snk_labs)
+
     def _expand_roots(self, seg: _Segment) -> _Segment:
         """Replace every whole-root node by that root's level-2 graph."""
         nodes, l2_edges = set(seg.nodes), set(seg.l2_edges)
