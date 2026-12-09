@@ -114,6 +114,25 @@ into every browser context, so there is no interactive login: mint a token once
 use it. `ChromeRenderer(storage_state=...)` takes an explicit Playwright
 credential file instead, for sources authenticated some other way.
 
+### Proofreading viewer
+
+A standalone proofreading app on the simulator, with FlyWire's controls and
+keybindings, for collecting proofreaders' interaction data:
+
+```
+pip install "ngllib @ git+https://github.com/Kev-Park/ngllib@proofreading"
+python -m ngllib.proofread.app --dataset sandbox --record recordings/
+```
+
+It opens in your browser (any recent Chrome, Edge, Firefox or Safari) and runs
+on Windows, macOS and Linux with an OpenGL 3.3 GPU driver (or Mesa on a Linux
+machine without a GPU). FlyWire data needs a CAVE token: the account button in
+the top bar links to the token page and saves the token for you. Edits are
+sandboxed by default -- nothing is written to FlyWire; `--edits remote` writes
+to the server and is only allowed on the Sandbox dataset. `--record DIR` keeps
+every input, state change and edit as JSONL (`--record-frames` also keeps the
+frames). Press `h` in the viewer for the keybindings.
+
 Documentation is WIP; please reach out to [kp0374@princeton.edu](mailto:kp0374@princeton.edu) if you have any questions.
 
 ---

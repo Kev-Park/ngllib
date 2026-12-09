@@ -75,6 +75,7 @@ def main():
         page = browser.new_page(viewport={"width": args.width, "height": args.height})
         page.on("pageerror", lambda e: page_errors.append(str(e)))
         page.on("console", lambda m: page_errors.append(m.text) if m.type == "error" else None)
+        page.set_default_timeout(10000)
         page.goto(url)
 
         def shot(name):
@@ -94,6 +95,33 @@ def main():
                 for (let i = 0; i < d.length; i += 4) {{ const g = (d[i] + d[i+1] + d[i+2]) / 3; s += g; s2 += g*g; if (g > 8) nz++; }}
                 const m = s / n; return {{mean: m, std: Math.sqrt(s2 / n - m*m), nonblack: nz / n, w: c.width, h: c.height}};
             }})()""")
+
+        def stable(get, quiet=0.4, timeout=5):
+            """The value once it has stopped changing (input still in flight
+            would otherwise be read half-applied)."""
+            last, since, t0 = get(), time.monotonic(), time.monotonic()
+            while time.monotonic() - t0 < timeout:
+                time.sleep(0.05)
+                v = get()
+                if v != last:
+                    last, since = v, time.monotonic()
+                elif time.monotonic() - since > quiet:
+                    break
+            return last
+
+        def sample_roots(n=7):
+            """{root: [(x, y, sv)]} from hovering a grid over the xy pane."""
+            settle("xy")
+            b = box("xy")
+            out = {}
+            for gy in np.linspace(0.2, 0.8, n):
+                for gx in np.linspace(0.2, 0.8, n):
+                    x, y = b["x"] + gx * b["width"], b["y"] + gy * b["height"]
+                    page.mouse.move(x, y)
+                    h = wait(lambda: (ui().get("hover") or None), 1.0)
+                    if h and h.get("root"):
+                        out.setdefault(h["root"], []).append((x, y, h["sv"]))
+            return out
 
         def status():
             return (ui().get("status") or {}).get("text", "")
@@ -148,7 +176,7 @@ def main():
         page.mouse.move(cx + 50, cy + 30, steps=5)
         page.mouse.up()
         wait(lambda: pos() != p0, 5)
-        p1 = pos()
+        p1 = stable(pos)
         xs = ui()["crossSectionScale"]
         dx, dy = p1[0] - p0[0], p1[1] - p0[1]
         check("drag translates the slice (content follows the mouse)",
@@ -324,12 +352,59 @@ def main():
             ok = wait(lambda: status() == "Undone.", 30)
             check("undo edit restores the pieces", ok and a_root in [s["id"] for s in ui()["segments"]], status=status())
             page.keyboard.press("Escape")
+            # quick cut: two far points of one segment
+            pa = roots[a_root]
+            if len(pa) >= 2:
+                far2 = max(((p, q) for i, p in enumerate(pa) for q in pa[i + 1:]),
+                           key=lambda pq: (pq[0][0] - pq[1][0]) ** 2 + (pq[0][1] - pq[1][1]) ** 2)
+                page.keyboard.press("c")
+                wait(lambda: status() == "Split mode activated.", 5)
+                page.mouse.click(far2[0][0], far2[0][1])
+                wait(lambda: "as source for split" in status(), 10)
+                t0 = time.monotonic()
+                page.mouse.click(far2[1][0], far2[1][1])
+                wait(lambda: status() == "Split done." or "failed" in status(), 120)
+                check("cut: c, click, click splits a segment", status() == "Split done.", status=status(),
+                      seconds=round(time.monotonic() - t0, 2))
+                settle("xy")
+                shot("cut")
+                page.locator("#more-btn").click()
+                page.locator('#more-menu a[data-act="undo-edit"]').click()
+                wait(lambda: status() == "Undone.", 30)
         else:
             check("merge: found two segments to merge", False, roots=len(roots))
 
+        # ---------------------------------------------------------- shatter, time control
+        page.mouse.move(cx, cy)
+        page.keyboard.press("Control+s")
+        ok = wait(lambda: status() == "Shatter on.", 5)
+        check("Ctrl+S shatters (supervoxel colours)", ok, status=status())
+        settle("xy")
+        shot("shatter")
+        page.keyboard.press("Control+s")
+        wait(lambda: status() == "Shatter off.", 5)
+        page.locator("#controls-btn").click() if page.locator("#sidepanel.hidden").count() else None
+        page.locator("#sp-tabs span", has_text="Graph").click()
+        page.locator('input[type="datetime-local"]').fill("2023-01-01T00:00:00")
+        page.locator('button[title="View the segmentation at this time"]').click()
+        ok = wait(lambda: ui().get("timestamp") and "as of" in status(), 10)
+        check("Time Control views the past segmentation", bool(ok), status=status(), ts=ui().get("timestamp"))
+        settle("xy", 60)
+        shot("timecontrol")
+        page.locator('button[title="Back to the latest segmentation"]').click()
+        wait(lambda: ui().get("timestamp") is None, 10)
+        check("Time Control resets to latest", ui().get("timestamp") is None)
+
         # ---------------------------------------------------------- multicut
-        root = ranked[0] if ranked else None
-        mpts = roots.get(root, [])
+        # The layer controls take room from the panes: sample with them open.
+        if page.locator("#sidepanel.hidden").count():
+            page.locator("#controls-btn").click()
+        page.locator("#sp-tabs span", has_text="Graph").click()
+        time.sleep(0.5)
+        roots2 = sample_roots()
+        ranked2 = sorted(roots2, key=lambda r: -len(roots2[r]))
+        root = ranked2[0] if ranked2 else None
+        mpts = roots2.get(root, [])
         if root and root not in [s["id"] for s in ui()["segments"] if s["visible"]]:
             page.mouse.dblclick(mpts[0][0], mpts[0][1])     # multicut points must be on a selected segment
             wait(lambda: root in [s["id"] for s in ui()["segments"] if s["visible"]], 5)
@@ -338,8 +413,6 @@ def main():
             far = max(((p, q) for i, p in enumerate(mpts) for q in mpts[i + 1:]),
                       key=lambda pq: (pq[0][0] - pq[1][0]) ** 2 + (pq[0][1] - pq[1][1]) ** 2)
         if far and far[0][2] != far[1][2]:
-            page.locator("#controls-btn").click()
-            page.locator("#sp-tabs span", has_text="Graph").click()
             page.locator('button[title^="Set split point"]').click()
             wait(lambda: ui().get("tool") == "multicut", 5)
             check("Set split point arms the multicut tool", ui().get("tool") == "multicut")
@@ -358,7 +431,8 @@ def main():
             settle("xy")
             shot("multicut_points")
             t0 = time.monotonic()
-            page.locator('button[title="Perform Multi-Cut"]').click()
+            if page.locator('button[title="Perform Multi-Cut"]').is_enabled():
+                page.locator('button[title="Perform Multi-Cut"]').click()
             ok = wait(lambda: status() == "Split done." or "failed" in status(), 120)
             check("Perform Multi-Cut splits the segment", status() == "Split done.", status=status(),
                   seconds=round(time.monotonic() - t0, 2))
@@ -380,7 +454,8 @@ def main():
                 time.sleep(0.3)
             ok = wait(lambda: len(ui()["proofread"]["path"]["points"]) == 2, 10)
             check("find path: Ctrl+click source and target", ok, status=status())
-            page.locator('button[title="Find path"]').click()
+            if page.locator('button[title="Find path"]').is_enabled():
+                page.locator('button[title="Find path"]').click()
             ok = wait(lambda: ui()["proofread"]["path"]["nm"] is not None or "failed" in status(), 60)
             check("find path draws a path", bool(ui()["proofread"]["path"]["nm"]), status=status())
             settle("3d")
@@ -390,6 +465,22 @@ def main():
         else:
             check("multicut: found two points on one segment", False, points=len(mpts))
 
+        # ---------------------------------------------------------- interactivity under a drag
+        settle("xy")
+        cx, cy = center("xy")
+        s0 = seq("xy")
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        t0 = time.monotonic()
+        for i in range(60):
+            page.mouse.move(cx + 3 * (i + 1), cy + 2 * (i + 1))
+            time.sleep(1 / 60)
+        page.mouse.up()
+        dur = time.monotonic() - t0
+        fps = (seq("xy") - s0) / dur
+        check("drag keeps the slice updating (>= 15 frames/s)", fps >= 15, fps=round(fps, 1),
+              render_ms=ui().get("render_ms"))
+
         # ---------------------------------------------------------- robustness
         page.set_viewport_size({"width": 1100, "height": 700})
         s0 = seq("xy")
@@ -398,8 +489,16 @@ def main():
         page.reload()
         ok = wait(lambda: page.evaluate("(window.__viewer.panes['xy']||{}).seq||0") > 0, 30)
         check("page reload reconnects", ok)
-        check("no page errors", not page_errors, errors=page_errors[:5])
         shot("final")
+        # dataset switch: a fresh engine on FlyWire's Sandbox
+        if args.dataset == "public":
+            page.select_option("#dataset", "sandbox")
+            ok = wait(lambda: page.evaluate("window.__viewer.ui() && window.__viewer.ui().dataset") == "sandbox"
+                      and page.evaluate("(window.__viewer.panes['xy']||{}).seq||0") > 0, 90)
+            check("dataset chooser switches to the Sandbox", bool(ok))
+            time.sleep(5)
+            shot("sandbox")
+        check("no page errors", not page_errors, errors=page_errors[:5])
         browser.close()
     rec = os.path.join(args.out, "session.jsonl")
     lines = sum(1 for _ in open(rec, encoding="utf-8")) if os.path.exists(rec) else 0

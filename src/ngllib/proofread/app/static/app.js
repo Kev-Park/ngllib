@@ -355,6 +355,7 @@ function renderSidePanel(force) {
       slider("Opacity (on)", "segmentation", "selectedAlpha", g.selectedAlpha),
       slider("Opacity (off)", "segmentation", "notSelectedAlpha", g.notSelectedAlpha),
       slider("Saturation", "segmentation", "saturation", g.saturation),
+      slider("3D opacity", "segmentation", "objectAlpha", g.objectAlpha),
       check("Load meshes", "segmentation", "meshes", g.meshes),
       check("Highlight on hover", "segmentation", "hoverHighlight", g.hoverHighlight),
       check("Hide segment ID 0", "segmentation", "hideSegmentZero", g.hideSegmentZero));

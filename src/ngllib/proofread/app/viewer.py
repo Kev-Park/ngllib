@@ -300,7 +300,13 @@ class Viewer:
         self._mesh_pool = ProcessPoolExecutor(2, mp_context=ctx)
         for _ in range(2):
             self._mesh_pool.submit(worker_mesh_warm, self.source)
-        self.gl = MeshRenderer(64, 64)
+        try:
+            self.gl = MeshRenderer(64, 64)
+        except Exception as e:
+            raise RuntimeError(
+                f"could not create an OpenGL 3.3 context ({e}). Update the graphics driver; "
+                "on Linux without a GPU, install Mesa (e.g. libegl1 and libgl1-mesa-dri). "
+                "NGL_GL_BACKEND=egl|default forces a context type.") from e
         logger.info("viewer GL: %s", self.gl.ctx.info.get("GL_RENDERER"))
         self.edits = self._edits_backend or make_edits(spec, self.edit_mode)
         self.session = ProofreadingSession(self.edits)
@@ -336,6 +342,7 @@ class Viewer:
         self._roots_pending: dict = {}    # seg tile key -> mapping future
         self._busy: str | None = None
         self._loading = None
+        self.perf: dict[str, float] = {}
         self.deleted_layers: list[str] = []
         self._record("start", dataset=self.dataset_key, edits=self.edit_mode, state=self.state)
 
@@ -1125,7 +1132,7 @@ class Viewer:
         if landed:
             names = {k[2] for k in landed}
             panes = [p for p in self.layout_panes if p in names]
-            if "xy" in names and self.state["settings"]["showSlices"]:
+            if panes and self.state["settings"]["showSlices"]:
                 panes.append("3d")
             self._touch(panes)
         mapped = False
@@ -1494,6 +1501,13 @@ class Viewer:
                     xy.css = (512, 512)
                 xy.slice_rgb = self._compose_slice(xy)
             em_tile, ext = xy.slice_rgb, self._plane_extent()
+        planes = []
+        if cfg["showSlices"]:
+            s_nm = float(self.state["crossSectionScale"]) * self.canonical_nm
+            for name in ("xz", "yz"):
+                p = self.panes[name]
+                if name in self.layout_panes and p.slice_rgb is not None:
+                    planes.append((p.slice_rgb, (p.css[0] * s_nm, p.css[1] * s_nm), AXES[name]))
         s = self.session
         markers = [(p.position_nm, (1, 0.15, 0.15, 1)) for p in s.multicut.groups[0]]
         markers += [(p.position_nm, (0.25, 0.35, 1, 1)) for p in s.multicut.groups[1]]
@@ -1504,7 +1518,8 @@ class Viewer:
         return self.gl.render(ids, self.pos_nm(), self.state["projectionOrientation"],
                               float(self.state["projectionScale"]) * self.canonical_nm, colors,
                               em_tile=em_tile, em_extent_nm=ext, axis_lines=cfg["showAxisLines"],
-                              markers=markers, polylines=lines)
+                              markers=markers, polylines=lines,
+                              mesh_alpha=float(cfg["segmentation"]["objectAlpha"]), planes=planes)
 
     # ------------------------------------------------------------------ frames
 
@@ -1519,6 +1534,7 @@ class Viewer:
             if pane.inflight >= 2 or pane.css == (1, 1):
                 continue
             self._dirty.discard(name)
+            t0 = time.perf_counter()
             if pane.axis is not None:
                 img = self._compose_slice(pane)
                 pane.slice_rgb = img
@@ -1530,6 +1546,7 @@ class Viewer:
             pane.seq += 1
             pane.inflight += 1
             data = buf.getvalue()
+            self.perf[name] = round((time.perf_counter() - t0) * 1000, 1)
             self._emit("frame", (name, pane.seq, data))
             if self.recorder is not None and self.recorder.frames_dir:
                 self.recorder.frame(name, pane.seq, data)
@@ -1575,7 +1592,7 @@ class Viewer:
             "timestamp": st.get("timestamp"),
             "can_undo": bool(self._history) or self._snapshot() != self._committed,
             "can_redo": bool(self._future),
-            "slice_px": list(xy.px),
+            "slice_px": list(xy.px), "render_ms": dict(self.perf),
             "loading": {"tiles": self.tiles.pending(), "meshes": len(self._mesh_futs),
                         "tile_errors": self.tiles.failures, "last_error": self.tiles.last_error},
             "state": self._snapshot(),

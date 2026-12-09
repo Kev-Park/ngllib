@@ -129,10 +129,12 @@ class MeshRenderer:
                 }""",
             fragment_shader="""#version 330
                 uniform vec3 color;
+                uniform float alpha;
                 in float v_l;
                 out vec4 frag;
-                void main() { frag = vec4(color * v_l, 1.0); }""",
+                void main() { frag = vec4(color * v_l, alpha); }""",
         )
+        self.prog["alpha"].value = 1.0
         self.line_prog = self.ctx.program(
             vertex_shader="""#version 330
                 uniform mat4 mvp;
@@ -312,7 +314,9 @@ class MeshRenderer:
             orthographic=self.orthographic)
         return view, proj
 
-    def _draw_plane(self, mvp_b, pos, em_tile, em_extent_nm, lfac):
+    def _draw_plane(self, mvp_b, pos, em_tile, em_extent_nm, lfac, axes=(0, 1, 2)):
+        """A textured section through `pos`: texture columns run along axis
+        `axes[0]`, rows along `axes[1]`, the plane is normal to `axes[2]`."""
         arr = np.ascontiguousarray(em_tile)
         if arr.ndim != 3:
             # Greyscale: replicate so one shader path serves both.
@@ -324,12 +328,15 @@ class MeshRenderer:
         tex.write(arr.tobytes())
         tex.use(0)
         hx, hy = em_extent_nm[0] / 2.0, em_extent_nm[1] / 2.0
-        quad = np.array([
-            pos[0] - hx, pos[1] - hy, pos[2], 0, 0,
-            pos[0] + hx, pos[1] - hy, pos[2], 1, 0,
-            pos[0] - hx, pos[1] + hy, pos[2], 0, 1,
-            pos[0] + hx, pos[1] + hy, pos[2], 1, 1,
-        ], dtype="f4")
+        u, v, _ = axes
+        rows = []
+        for su, sv, tu, tv in ((-1, -1, 0, 0), (1, -1, 1, 0), (-1, 1, 0, 1), (1, 1, 1, 1)):
+            # pos stays float32, so the arithmetic matches the RL path bit for bit.
+            p = list(pos)
+            p[u] = p[u] + su * hx
+            p[v] = p[v] + sv * hy
+            rows += [*p, tu, tv]
+        quad = np.array(rows, dtype="f4")
         self._quad_vbo.write(quad.tobytes())
         self.plane_prog["mvp"].write(mvp_b)
         self.plane_prog["lfac"].value = float(lfac)
@@ -338,14 +345,18 @@ class MeshRenderer:
     def render(self, root_id, position_nm, quat, zoom_nm,
                color, em_tile=None, em_extent_nm=None,
                em_gain: float = 1.0, axis_lines: bool = True,
-               markers=(), polylines=()) -> np.ndarray:
+               markers=(), polylines=(), mesh_alpha: float = 1.0, planes=()) -> np.ndarray:
         """Full 3D pane: mesh(es) + section plane + axis lines. (H, W, 3) uint8.
 
         `root_id` is one id or a sequence of them; `color` is correspondingly
         one RGB triple or one per id. `markers` are (xyz_nm, rgba) points
         drawn as small 3D crosses (multicut points, annotations); `polylines`
         are (points_nm (n, 3), rgba) paths (find path). Both are drawn over
-        the meshes, as Neuroglancer draws annotations.
+        the meshes, as Neuroglancer draws annotations. `mesh_alpha` < 1 (the
+        3D opacity slider) blends the meshes over the opaque section plane,
+        without depth writes -- per-mesh, not per-triangle, ordering. `planes`
+        adds sections in other orientations, (tile, extent_nm, (u, v, w) axes),
+        as the 4-panel layout shows all three.
         """
         view, proj = self._matrices(position_nm, quat, zoom_nm)
         mvp = (proj @ view).astype("f4")
@@ -365,11 +376,29 @@ class MeshRenderer:
         single = isinstance(root_id, (str, int)) or (
             len(color) > 0 and not isinstance(color[0],
                                               (list, tuple, np.ndarray)))
-        self._draw_meshes(ids, [color] * len(ids) if single else list(color))
+        colors = [color] * len(ids) if single else list(color)
+        lfac = (0.2 + abs(ldir[2]) * 0.8) * em_gain
 
-        if em_tile is not None:
-            self._draw_plane(mvp_b, pos, em_tile, em_extent_nm,
-                             (0.2 + abs(ldir[2]) * 0.8) * em_gain)
+        def sections():
+            if em_tile is not None:
+                self._draw_plane(mvp_b, pos, em_tile, em_extent_nm, lfac)
+            for tile, ext, axes in planes:
+                self._draw_plane(mvp_b, pos, tile, ext,
+                                 (0.2 + abs(ldir[axes[2]]) * 0.8) * em_gain, axes)
+        if mesh_alpha >= 1.0:
+            self._draw_meshes(ids, colors)
+            sections()
+        else:
+            sections()
+            mgl = self._moderngl
+            self.ctx.enable(mgl.BLEND)
+            self.ctx.blend_func = mgl.SRC_ALPHA, mgl.ONE_MINUS_SRC_ALPHA
+            self.fbo.depth_mask = False
+            self.prog["alpha"].value = float(max(0.0, mesh_alpha))
+            self._draw_meshes(ids, colors)
+            self.prog["alpha"].value = 1.0
+            self.fbo.depth_mask = True
+            self.ctx.disable(mgl.BLEND)
 
         self.ctx.enable(self._moderngl.BLEND)
         self.line_prog["mvp"].write(mvp_b)
