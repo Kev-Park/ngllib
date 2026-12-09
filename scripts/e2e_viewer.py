@@ -515,10 +515,13 @@ def main():
             page.keyboard.up("Control")
             ok = wait(lambda: len(ui().get("annotations", [])) == 1, 5)
             check("annotation tool: Ctrl+click adds a point", bool(ok))
+            wait(lambda: page.locator("#sp-body .ann").count() == 1, 5)
             with page.expect_download() as dl:
                 page.locator('button[title="Download the annotations"]').click()
             text = open(dl.value.path(), encoding="utf-8").read()
-            check("annotations export as CSV", text.startswith("x,y,z") and len(text.splitlines()) == 2, csv=text[:120])
+            check("annotations export as CSV", text.startswith("x,y,z") and len(text.splitlines()) == 2, csv=text[:120],
+                  client=page.evaluate("JSON.stringify(window.__viewer.ui().annotations)"),
+                  rows=page.locator("#sp-body .ann").count())
             page.keyboard.press("Escape")
             x0 = ui()["annotations"][0]["point"][0]
             page.mouse.move(cx + 20, cy + 20)

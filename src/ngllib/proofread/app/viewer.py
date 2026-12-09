@@ -1498,34 +1498,47 @@ class Viewer:
         W, H = pane.px
         pos = self.pos_nm()
         cfg = self.state["settings"]
-        out = np.zeros((H, W, 3), dtype=np.float32)
         wants = []
         prefetch = []
+        gray = np.zeros((H, W), dtype=np.uint8)
         if cfg["image"]["visible"]:
-            gray = np.zeros((H, W), dtype=np.float32)
             self._draw_layer("image", pane, pos, W, H, wants, prefetch,
                              lambda rr, cc, data, lv, lu: gray.__setitem__(
                                  (rr, cc), data[np.ix_(lv, lu)]))
-            out += (gray * cfg["image"]["opacity"])[..., None]
-        if cfg["segmentation"]["visible"]:
-            pals = self._view_pals[pane.name] = {}
+        base = gray.astype(np.float32)
+        if cfg["image"]["opacity"] != 1:
+            base *= float(cfg["image"]["opacity"])
+        if not cfg["segmentation"]["visible"]:
+            self.tiles.want(wants + prefetch)
+            return np.repeat(base.astype(np.uint8)[..., None], 3, axis=2)
+        # Each pixel keeps the palette entry of the finest tile drawn over it
+        # (coarse tiles go first); one blend at the end, so a coarse tile
+        # under a fine one never tints twice. Entry 0 is transparent.
+        pals = self._view_pals[pane.name] = {}
+        gidx = np.zeros((H, W), dtype=np.int32)
+        premul, alphas, count = [np.zeros((1, 3), np.float32)], [np.zeros(1, np.float32)], [1]
 
-            def put(rr, cc, data, lv, lu, key=None):
-                pal, idx = data
-                pals[key] = pal
-                lut = self._tile_lut(key, pal)
-                if lut is None:
-                    return
-                rgb, alpha = lut
-                ii = idx[np.ix_(lv, lu)]
-                a = alpha[ii][..., None]
-                if not a.any():
-                    return
-                region = out[rr, cc]
-                out[rr, cc] = region * (1 - a) + rgb[ii] * 255.0 * a
-            self._draw_layer("segmentation", pane, pos, W, H, wants, prefetch, put, pass_key=True)
+        def put(rr, cc, data, lv, lu, key=None):
+            pal, idx = data
+            pals[key] = pal
+            lut = self._tile_lut(key, pal)
+            if lut is None:
+                return                  # untinted until its mapping lands
+            rgb, alpha = lut
+            if not alpha.any():
+                gidx[rr, cc] = 0
+                return
+            gidx[rr, cc] = idx[np.ix_(lv, lu)].astype(np.int32) + count[0]
+            premul.append(rgb * (255.0 * alpha)[:, None])
+            alphas.append(alpha)
+            count[0] += len(alpha)
+        self._draw_layer("segmentation", pane, pos, W, H, wants, prefetch, put, pass_key=True)
         self.tiles.want(wants + prefetch)
-        return np.clip(out, 0, 255).astype(np.uint8)
+        a = np.concatenate(alphas)[gidx]
+        out = np.concatenate(premul).astype(np.float32)[gidx]
+        out += (base * (1 - a))[..., None]
+        # base*(1-a) + 255*a <= 255 up to rounding, which truncation absorbs.
+        return out.astype(np.uint8)
 
     def _draw_layer(self, layer, pane, pos, W, H, wants, prefetch, put, pass_key=False) -> None:
         nlev = len(self.scales[layer])
