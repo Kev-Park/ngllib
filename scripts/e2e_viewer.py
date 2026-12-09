@@ -50,6 +50,7 @@ def main():
             last_ui.clear()
             last_ui.update(payload)
         orig_sink(kind, payload)
+    app._sink = sink                    # engines started later (dataset switch) report here too
     app.viewer.sink = sink
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
     t_start = time.monotonic()
@@ -108,6 +109,60 @@ def main():
                 elif time.monotonic() - since > quiet:
                     break
             return last
+
+        def sandbox_multicut():
+            """Multicut on FlyWire's Sandbox, where the split preview is the
+            server's own cut (public data refuses it with a 401)."""
+            if page.locator("#sidepanel.hidden").count():
+                page.locator("#controls-btn").click()
+            page.locator("#sp-tabs span", has_text="Graph").click()
+            time.sleep(0.5)
+            rs = sample_roots()
+            root = max(rs, key=lambda r: len(rs[r])) if rs else None
+            pts = rs.get(root, [])
+            far = None
+            if len(pts) >= 2:
+                far = max(((p, q) for i, p in enumerate(pts) for q in pts[i + 1:]),
+                          key=lambda pq: (pq[0][0] - pq[1][0]) ** 2 + (pq[0][1] - pq[1][1]) ** 2)
+            if not (far and far[0][2] != far[1][2]):
+                check("Sandbox: a segment with two supervoxels in view", False, roots=len(rs))
+                return
+            if root not in [s["id"] for s in ui()["segments"] if s["visible"]]:
+                page.mouse.dblclick(far[0][0], far[0][1])
+                wait(lambda: root in [s["id"] for s in ui()["segments"] if s["visible"]], 10)
+            page.locator('button[title^="Set split point"]').click()
+            wait(lambda: ui().get("tool") == "multicut", 5)
+            for i, (group, p) in enumerate((("red", far[0]), ("blue", far[1]))):
+                if ui()["proofread"]["multicut"]["active"] != group:
+                    page.keyboard.press("g")
+                    wait(lambda: ui()["proofread"]["multicut"]["active"] == group, 5)
+                page.keyboard.down("Control")
+                page.mouse.click(p[0], p[1])
+                page.keyboard.up("Control")
+                wait(lambda: len(ui()["proofread"]["multicut"][group]) == 1, 15)
+            check("Sandbox: red and blue split points set",
+                  all(len(ui()["proofread"]["multicut"][g]) == 1 for g in ("red", "blue")), status=status())
+            before = stats("xy")
+            if page.locator('button[title="Split preview"]').is_enabled():
+                page.locator('button[title="Split preview"]').click()
+            ok = wait(lambda: status().startswith("Split preview:") or "failed" in status(), 120)
+            settle("xy")
+            edits = app.viewer.edits
+            check("Sandbox: split preview (FlyWire's server cut) tints the two pieces",
+                  bool(ok) and "illegal" not in status() and "failed" not in status(), status=status(),
+                  server_cut=getattr(edits, "server_cut", None), before=before, after=stats("xy"))
+            shot("sandbox_preview")
+            t0 = time.monotonic()
+            if page.locator('button[title="Perform Multi-Cut"]').is_enabled():
+                page.locator('button[title="Perform Multi-Cut"]').click()
+            ok = wait(lambda: status() == "Split done." or "failed" in status(), 120)
+            check("Sandbox: Perform Multi-Cut splits the segment", status() == "Split done.", status=status(),
+                  seconds=round(time.monotonic() - t0, 2), server_cut=getattr(edits, "server_cut", None))
+            settle("xy")
+            shot("sandbox_multicut_done")
+            page.locator('button[title="Undo the last merge / split"]').click()
+            ok = wait(lambda: status() == "Undone.", 30)
+            check("Sandbox: undo restores the segment", bool(ok), status=status())
 
         def sample_roots(n=7):
             """{root: [(x, y, sv)]} from hovering a grid over the xy pane."""
@@ -732,6 +787,8 @@ def main():
             check("dataset chooser switches to the Sandbox", bool(ok))
             time.sleep(5)
             shot("sandbox")
+            if ok:
+                sandbox_multicut()
         check("no page errors", not page_errors, errors=page_errors[:5])
         browser.close()
     rec = os.path.join(args.out, "session.jsonl")
