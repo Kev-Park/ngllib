@@ -1,0 +1,39 @@
+# The proofreading viewer on the machines proofreaders use: Linux (Mesa
+# software GL, as on a laptop without a GPU driver), Windows and macOS.
+# Unit tests, an offscreen GL smoke test, and an app smoke test (server, page,
+# WebSocket, engine startup). No CAVE token here, so FlyWire datasets are
+# expected to answer with a clear token error rather than frames.
+name: viewer-portability
+
+on:
+  push:
+    branches: [proofreading]
+    paths: ["src/**", "scripts/*_smoke.py", "tests/**", "pyproject.toml", ".github/workflows/viewer-portability.yml"]
+  workflow_dispatch:
+
+jobs:
+  portability:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Mesa (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1-mesa-dri libgl1
+      - name: Install
+        run: python -m pip install -e . pytest
+      - name: Unit tests
+        run: python -m pytest -q -p no:cacheprovider tests
+      - name: GL smoke (required on Linux and macOS)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then python scripts/gl_smoke.py; else python scripts/gl_smoke.py --require; fi
+      - name: App smoke
+        run: python scripts/app_smoke.py --timeout 150

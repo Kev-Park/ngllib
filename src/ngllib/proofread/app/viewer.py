@@ -302,12 +302,15 @@ class Viewer:
             self._mesh_pool.submit(worker_mesh_warm, self.source)
         try:
             self.gl = MeshRenderer(64, 64)
-        except Exception as e:
-            raise RuntimeError(
-                f"could not create an OpenGL 3.3 context ({e}). Update the graphics driver; "
-                "on Linux without a GPU, install Mesa (e.g. libegl1 and libgl1-mesa-dri). "
-                "NGL_GL_BACKEND=egl|default forces a context type.") from e
-        logger.info("viewer GL: %s", self.gl.ctx.info.get("GL_RENDERER"))
+            logger.info("viewer GL: %s", self.gl.ctx.info.get("GL_RENDERER"))
+        except Exception as e:  # noqa: BLE001 - the 2D panes and edits work without GL
+            # No OpenGL 3.3 (a VM, Remote Desktop, or a missing driver):
+            # proofread in 2D; the 3D pane says why it is empty.
+            self.gl = None
+            self.gl_error = (f"3D view unavailable: no OpenGL 3.3 ({e}). Update the graphics "
+                             "driver; on Linux without a GPU, install Mesa (libegl1, "
+                             "libgl1-mesa-dri). Proofreading in 2D still works.")
+            logger.warning(self.gl_error)
         self.edits = self._edits_backend or make_edits(spec, self.edit_mode)
         self.session = ProofreadingSession(self.edits)
         self._edit_pool = ThreadPoolExecutor(1, thread_name_prefix="viewer-edit")
@@ -345,6 +348,7 @@ class Viewer:
         self._last_prefetch = 0.0
         self._last_input = 0.0
         self._last_3d = 0.0
+        self.gl_error = None
         self._selected_annotation = None  # Ctrl+right-click
         self._prefetch_key = None
         self._view_pals = {}             # slice pane -> {tile key: palette} drawn last frame
@@ -740,6 +744,8 @@ class Viewer:
 
     def _depth(self, pane: Pane, ids, include_plane: bool):
         w, h = pane.px
+        if self.gl is None:
+            return np.ones((h, w), np.float32), np.eye(4), np.eye(4)
         self.gl.resize(w, h)
         self.gl.orthographic = bool(self.state["settings"].get("orthographic"))
         ext = self._plane_extent() if include_plane and self.state["settings"]["showSlices"] else None
@@ -1315,6 +1321,8 @@ class Viewer:
     def _submit_mesh(self, mid: str) -> None:
         from ...simulator.em import worker_mesh, worker_mesh_parts
 
+        if self.gl is None:
+            return
         if mid in self._mesh_futs or (self.gl.has_mesh(mid) and mid not in self._mesh_coarse):
             return
         if time.monotonic() - self._mesh_failed.get(mid, -1e9) < 30:
@@ -1626,6 +1634,19 @@ class Viewer:
 
     # ------------------------------------------------------------------ 3D
 
+    def _no_gl_image(self, w: int, h: int) -> np.ndarray:
+        from PIL import Image, ImageDraw
+        import textwrap
+
+        im = Image.new("RGB", (w, h), (0, 0, 0))
+        dr = ImageDraw.Draw(im)
+        lines = textwrap.wrap(self.gl_error or "", max(20, w // 7))
+        y = max(8, h // 2 - 7 * len(lines))
+        for line in lines:
+            dr.text((10, y), line, fill=(200, 200, 200))
+            y += 14
+        return np.asarray(im)
+
     def _plane_extent(self):
         xy = self.panes["xy"]
         s = float(self.state["crossSectionScale"]) * self.canonical_nm
@@ -1633,6 +1654,8 @@ class Viewer:
 
     def _render_3d(self, pane: Pane) -> np.ndarray:
         w, h = pane.px
+        if self.gl is None:
+            return self._no_gl_image(w, h)
         self.gl.resize(w, h)
         self.gl.orthographic = bool(self.state["settings"].get("orthographic"))
         ids, colors = self._draw_ids()
@@ -1753,7 +1776,8 @@ class Viewer:
             "can_undo": bool(self._history) or self._snapshot() != self._committed,
             "can_redo": bool(self._future),
             "slice_px": list(xy.px), "render_ms": dict(self.perf),
-            "gl": self.gl.ctx.info.get("GL_RENDERER"),
+            "gl": None if self.gl is None else self.gl.ctx.info.get("GL_RENDERER"),
+            "gl_error": self.gl_error,
             "loading": {"tiles": self.tiles.pending(), "meshes": len(self._mesh_futs),
                         "tile_errors": self.tiles.failures, "last_error": self.tiles.last_error},
             "state": self._snapshot(),

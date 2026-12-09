@@ -73,11 +73,13 @@ class MeshRenderer:
         cannot be mapped still fails loudly -- silently rendering on another
         GPU was a real bug once (co-pane, 2026-10-01). Windows and macOS have
         no EGL: they get the native WGL / CGL context.
-        NGL_GL_BACKEND=egl|default forces a choice.
+        NGL_GL_BACKEND=egl|default forces a choice; none disables GL.
         """
         import sys
 
         forced = os.environ.get("NGL_GL_BACKEND")
+        if forced == "none":            # tests the viewer's no-GL fallback
+            raise RuntimeError("OpenGL disabled by NGL_GL_BACKEND=none")
         linux = sys.platform.startswith("linux")
         # require=330: macOS only hands out a core profile when asked for one.
         if forced == "default" or (forced is None and not linux):

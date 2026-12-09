@@ -166,7 +166,11 @@ def main():
         wait(lambda: ui().get("loading", {}).get("meshes", 1) == 0, 90)
         settle("3d")
         st3 = stats("3d")
-        check("3d pane shows the selected neuron", st3["nonblack"] > 0.01, **st3)
+        if ui().get("gl") is None:          # no OpenGL 3.3: 2D proofreading, 3D explains why
+            check("no GL: the 3d pane says why it is empty", bool(ui().get("gl_error")) and st3["nonblack"] > 0.001,
+                  gl_error=ui().get("gl_error"), **st3)
+        else:
+            check("3d pane shows the selected neuron", st3["nonblack"] > 0.01, **st3)
         b = box("xy")
         check("pane canvas matches its CSS size", abs(stats("xy")["w"] - round(b["width"])) <= 1,
               canvas=stats("xy")["w"], css=b["width"])

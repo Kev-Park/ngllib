@@ -251,6 +251,7 @@ function onUI(m) {
   }
   const prev = ui;
   ui = m;
+  if (m.gl_error && !(prev && prev.gl_error)) toast(m.gl_error);
   if (!prev || prev.layout !== m.layout || JSON.stringify(prev.panes) !== JSON.stringify(m.panes)) buildPanes(m.layout, m.panes);
   // top bar
   $("voxel").textContent = m.voxel.map((v) => +v.toFixed(2)).join("×") + " nm³";
