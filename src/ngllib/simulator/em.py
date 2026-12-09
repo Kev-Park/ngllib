@@ -512,19 +512,17 @@ def _decode_draco(blobs) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
 class GrapheneMeshFetcher:
     """A whole segment's mesh from a graphene source, loaded the way the
     browser loads it: one manifest, many parallel (byte-range) downloads, and
-    decoding spread over processes as batches arrive -- no stitching.
+    decoding (with normals) spread over processes -- no stitching.
 
     CloudVolume's `mesh.get` decodes fragments one by one and stitches them,
     which took 31.7 s for a 523-fragment Sandbox neuron that FlyWire shows in
-    ~4 s; this path took 5.5 s before decoding moved to processes (2026-12-09).
+    ~4.5 s; this path takes 3.4-3.7 s (2026-12-09).
     The manifest must be VERIFIED: that is when the server adds the byte
     offsets of sharded fragments (unverified, every sharded name failed to
     parse).
     """
 
-    BATCH = 64
-
-    def __init__(self, seg_url: str, threads: int = 32, decode_procs: int = 6):
+    def __init__(self, seg_url: str, threads: int = 64, decode_procs: int = 6):
         from cloudvolume import CloudVolume
 
         self._cv = CloudVolume(seg_url, use_https=True, progress=False)
@@ -561,30 +559,23 @@ class GrapheneMeshFetcher:
                        for layer, f, s, n, _ in lists["initial"]])
         return [(base, {"path": f}) for f in manifest["fragments"] if f]
 
-    def get(self, root: int) -> tuple[np.ndarray, np.ndarray]:
-        from concurrent.futures import ThreadPoolExecutor
-
+    def get(self, root: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(vertices, faces, vertex normals). One bulk parallel download, then
+        decoding split evenly over the processes: 3.4-3.7 s on the 523-fragment
+        neuron, against 5.0 s when batches were decoded as they landed (the
+        batched downloads ran slower than one bulk get)."""
         from cloudfiles import CloudFiles
 
         secrets = self._cv.mesh.config.secrets
         reqs = self._requests(int(root))
-        batches = [reqs[i:i + self.BATCH] for i in range(0, len(reqs), self.BATCH)]
-
-        def download(batch):
-            blobs = []
-            for path in {p for p, _ in batch}:
-                got = CloudFiles(path, secrets=secrets, num_threads=self._threads).get(
-                    [r for p, r in batch if p == path])
-                blobs += [f["content"] for f in got if f["content"]]
-            return blobs
-
-        pool = self._decode_pool()
-        decoding = []
-        with ThreadPoolExecutor(4) as dl:
-            for blobs in dl.map(download, batches):        # decode each batch as it lands
-                if blobs:
-                    decoding.append(pool.apply_async(_decode_draco, (blobs,)))
-        parts = [p for res in decoding for p in res.get()]
+        blobs = []
+        for path in {p for p, _ in reqs}:
+            got = CloudFiles(path, secrets=secrets, num_threads=self._threads).get(
+                [r for p, r in reqs if p == path])
+            blobs += [f["content"] for f in got if f["content"]]
+        n = max(1, min(len(blobs), 2 * self._procs))
+        parts = [p for res in self._decode_pool().map(_decode_draco, [blobs[i::n] for i in range(n)])
+                 for p in res]
         if not parts:
             raise IndexError(f"no mesh fragments for segment {root}")
         offsets = np.cumsum([0] + [len(v) for v, _, _ in parts[:-1]])
