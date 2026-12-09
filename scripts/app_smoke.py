@@ -119,10 +119,43 @@ def main() -> int:
         if app.viewer is not None:
             app.viewer.stop()
         srv.shutdown()
+    report["tile"] = spawned_tile(args.dataset)
     print(json.dumps(report, default=str, indent=1))
     answered = bool(report.get("frames")) or bool(report.get("error"))
-    ok = report.get("page") and report.get("static") and report.get("ui") is not None and answered
+    ok = report.get("page") and report.get("static") and answered and report["tile"].get("ok")
     return 0 if ok else 1
+
+
+def spawned_tile(dataset: str) -> dict:
+    """An EM tile at the dataset's start view, fetched on a spawned worker
+    process exactly as the viewer's tile pool does (spawn pools are where
+    Windows and macOS differ from Linux). The EM needs no token."""
+    import math
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    import numpy as np
+
+    from ngllib.proofread.app.slices import fetch_tile, read_scales, tile_shape
+    from ngllib.proofread.app.viewer import DATASETS
+
+    spec = DATASETS[dataset]
+    mip = spec.get("em_min_mip", 0)
+    t0 = time.monotonic()
+    try:
+        res = read_scales(spec["em"], "image")[mip].resolution
+        pos = np.asarray(spec["start"]["position"]) * np.asarray(spec["voxel_nm"])
+        shp = tile_shape(res, 0, 1)
+        tu = int(math.floor(pos[0] / res[0])) // shp[0]
+        tv = int(math.floor(pos[1] / res[1])) // shp[1]
+        w = int(math.floor(pos[2] / res[2]))
+        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+            tile = pool.submit(fetch_tile, spec["em"], "image", mip, "xy", w, tu, tv, shp).result(timeout=120)
+        return {"ok": tile.shape == (shp[1], shp[0]) and float(tile.std()) > 5,
+                "shape": list(tile.shape), "std": round(float(tile.std()), 1),
+                "seconds": round(time.monotonic() - t0, 1)}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
 if __name__ == "__main__":

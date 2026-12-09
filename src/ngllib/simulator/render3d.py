@@ -329,7 +329,8 @@ class MeshRenderer:
 
     def _draw_plane(self, mvp_b, pos, em_tile, em_extent_nm, lfac, axes=(0, 1, 2)):
         """A textured section through `pos`: texture columns run along axis
-        `axes[0]`, rows along `axes[1]`, the plane is normal to `axes[2]`."""
+        `axes[0]`, rows along `axes[1]`, the plane is normal to `axes[2]`.
+        `axes` are axis indices, or three unit vectors (a rotated section)."""
         arr = np.ascontiguousarray(em_tile)
         if arr.ndim != 3:
             # Greyscale: replicate so one shader path serves both.
@@ -344,10 +345,13 @@ class MeshRenderer:
         u, v, _ = axes
         rows = []
         for su, sv, tu, tv in ((-1, -1, 0, 0), (1, -1, 1, 0), (-1, 1, 0, 1), (1, 1, 1, 1)):
-            # pos stays float32, so the arithmetic matches the RL path bit for bit.
-            p = list(pos)
-            p[u] = p[u] + su * hx
-            p[v] = p[v] + sv * hy
+            if np.ndim(u):                  # rotated: corners along the given directions
+                p = list(np.asarray(pos, np.float64) + su * hx * np.asarray(u) + sv * hy * np.asarray(v))
+            else:
+                # pos stays float32, so the arithmetic matches the RL path bit for bit.
+                p = list(pos)
+                p[u] = p[u] + su * hx
+                p[v] = p[v] + sv * hy
             rows += [*p, tu, tv]
         quad = np.array(rows, dtype="f4")
         self._quad_vbo.write(quad.tobytes())
@@ -368,7 +372,7 @@ class MeshRenderer:
         the meshes, as Neuroglancer draws annotations. `mesh_alpha` < 1 (the
         3D opacity slider) blends the meshes over the opaque section plane,
         without depth writes -- per-mesh, not per-triangle, ordering. `planes`
-        adds sections in other orientations, (tile, extent_nm, (u, v, w) axes),
+        adds sections in other orientations, (tile, extent_nm, (u, v, w) axes or unit vectors),
         as the 4-panel layout shows all three.
         """
         view, proj = self._matrices(position_nm, quat, zoom_nm)
@@ -396,8 +400,8 @@ class MeshRenderer:
             if em_tile is not None:
                 self._draw_plane(mvp_b, pos, em_tile, em_extent_nm, lfac)
             for tile, ext, axes in planes:
-                self._draw_plane(mvp_b, pos, tile, ext,
-                                 (0.2 + abs(ldir[axes[2]]) * 0.8) * em_gain, axes)
+                facing = abs(float(np.dot(ldir, axes[2]))) if np.ndim(axes[2]) else abs(ldir[axes[2]])
+                self._draw_plane(mvp_b, pos, tile, ext, (0.2 + facing * 0.8) * em_gain, axes)
         if mesh_alpha >= 1.0:
             self._draw_meshes(ids, colors)
             sections()

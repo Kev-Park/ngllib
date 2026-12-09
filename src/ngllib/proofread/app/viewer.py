@@ -300,6 +300,7 @@ class Viewer:
         self._mesh_pool = ProcessPoolExecutor(2, mp_context=ctx)
         for _ in range(2):
             self._mesh_pool.submit(worker_mesh_warm, self.source)
+        self.gl_error = None
         try:
             self.gl = MeshRenderer(64, 64)
             logger.info("viewer GL: %s", self.gl.ctx.info.get("GL_RENDERER"))
@@ -319,7 +320,8 @@ class Viewer:
         self._pick_em = None
 
         st = {"position": [0.0, 0.0, 0.0], "crossSectionScale": 1.0, "projectionScale": 20000.0,
-              "projectionOrientation": list(IDENTITY), "layout": "xy-3d", "segments": [],
+              "projectionOrientation": list(IDENTITY), "crossSectionOrientation": list(IDENTITY),
+              "layout": "xy-3d", "segments": [],
               "annotations": [], **copy.deepcopy(spec["start"])}
         st.update(copy.deepcopy(self._start_state or {}))
         st.setdefault("settings", default_settings())
@@ -348,7 +350,6 @@ class Viewer:
         self._last_prefetch = 0.0
         self._last_input = 0.0
         self._last_3d = 0.0
-        self.gl_error = None
         self._selected_annotation = None  # Ctrl+right-click
         self._prefetch_key = None
         self._view_pals = {}             # slice pane -> {tile key: palette} drawn last frame
@@ -474,13 +475,45 @@ class Viewer:
         """nm per RENDERED pixel of a slice pane."""
         return float(self.state["crossSectionScale"]) * self.canonical_nm / pane.scale
 
+    def oblique(self) -> bool:
+        """Whether the cross-sections are rotated off the volume axes."""
+        q = self.state.get("crossSectionOrientation") or IDENTITY
+        return abs(abs(float(q[3])) - 1.0) > 1e-9
+
+    def basis(self, pane: Pane):
+        """(U, V, N): world directions of a slice pane's screen right, screen
+        down and normal, under the cross-section orientation."""
+        u, v, w = AXES[pane.axis]
+        eye = np.eye(3)
+        if not self.oblique():
+            return eye[u], eye[v], eye[w]
+        r = quat_mat(self.state["crossSectionOrientation"])
+        return r @ eye[u], r @ eye[v], r @ eye[w]
+
+    def _rotate_sections(self, pane: Pane, local_axis: int, angle: float) -> None:
+        """Rotate every cross-section about one of this pane's own axes (0 =
+        screen right, 1 = screen down, 2 = normal), as Neuroglancer does."""
+        axis = self.basis(pane)[local_axis]
+        q = self.state.get("crossSectionOrientation") or IDENTITY
+        self.state["crossSectionOrientation"] = quat_norm(quat_mul(quat_axis(axis, angle), q))
+        self._touch()
+
     def slice_world_nm(self, pane: Pane, x_css: float, y_css: float) -> np.ndarray:
-        u, v, _ = AXES[pane.axis]
+        U, V, _ = self.basis(pane)
         s = float(self.state["crossSectionScale"]) * self.canonical_nm
-        p = self.pos_nm().copy()
-        p[u] += (x_css - pane.css[0] / 2) * s
-        p[v] += (y_css - pane.css[1] / 2) * s
-        return p
+        return (self.pos_nm() + (x_css - pane.css[0] / 2) * s * U
+                + (y_css - pane.css[1] / 2) * s * V)
+
+    def slice_screen(self, pane: Pane, p_nm, half_nm: float | None = None):
+        """(x, y) css pixels of a world point in a slice pane, or None when it
+        lies more than `half_nm` (default half a section) off the plane."""
+        U, V, N = self.basis(pane)
+        rel = np.asarray(p_nm, dtype=np.float64) - self.pos_nm()
+        half = self.voxel_nm[AXES[pane.axis][2]] / 2 if half_nm is None else half_nm
+        if abs(float(rel @ N)) > half:
+            return None
+        s = float(self.state["crossSectionScale"]) * self.canonical_nm
+        return pane.css[0] / 2 + float(rel @ U) / s, pane.css[1] / 2 + float(rel @ V) / s
 
     # ------------------------------------------------------------------ mouse
 
@@ -557,7 +590,10 @@ class Viewer:
             shift = bool(m.get("shift"))
             if pane.axis is not None:
                 if shift:
-                    self._set_status("Rotating a cross-section is not supported (axis-aligned slices only).")
+                    # Neuroglancer's slice-view Shift+drag: rotate about the
+                    # pane's down axis by dx/4 and its right axis by dy/4 degrees.
+                    self._rotate_sections(pane, 1, -dx / 4 * math.pi / 180)
+                    self._rotate_sections(pane, 0, dy / 4 * math.pi / 180)
                 else:
                     self._translate_slice(pane, dx, dy)
             elif shift:
@@ -604,26 +640,20 @@ class Viewer:
         within `radius` css pixels."""
         if pane.axis is None:
             return None
-        u, v, w = AXES[pane.axis]
-        s = float(self.state["crossSectionScale"]) * self.canonical_nm
-        pos = self.pos_nm()
         best, best_d = None, radius
         for i, a in enumerate(self.state.get("annotations", [])):
-            p = np.asarray(a["point"], dtype=np.float64) * self.voxel_nm
-            if abs(p[w] - pos[w]) > self.voxel_nm[w] / 2:
+            q = self.slice_screen(pane, np.asarray(a["point"], dtype=np.float64) * self.voxel_nm)
+            if q is None:
                 continue
-            d = math.hypot(pane.css[0] / 2 + (p[u] - pos[u]) / s - x, pane.css[1] / 2 + (p[v] - pos[v]) / s - y)
+            d = math.hypot(q[0] - x, q[1] - y)
             if d <= best_d:
                 best, best_d = i, d
         return best
 
     def _translate_slice(self, pane: Pane, dx: float, dy: float) -> None:
-        u, v, _ = AXES[pane.axis]
+        U, V, _ = self.basis(pane)
         s = float(self.state["crossSectionScale"]) * self.canonical_nm
-        p = self.pos_nm()
-        p[u] -= dx * s
-        p[v] -= dy * s
-        self.set_pos_nm(p)
+        self.set_pos_nm(self.pos_nm() - (dx * U + dy * V) * s)
 
     def _rotate_3d(self, dx: float, dy: float) -> None:
         # Neuroglancer's perspective drag: rotateRelative about the view's
@@ -658,7 +688,15 @@ class Viewer:
             self.set_pos_nm(self.pos_nm() + before - after)
             return
         k = 1000 if (ctrl and shift and alt) else 100 if (ctrl and shift) else 10 if shift else 1
-        self._step_axis(AXES[pane.axis][2], sign * k)
+        self._step_pane(pane, 2, sign * k)
+
+    def _step_pane(self, pane: Pane, local_axis: int, n: float) -> None:
+        """Move n sections along a slice pane's right / down / normal axis."""
+        if not self.oblique():
+            self._step_axis(AXES[pane.axis][local_axis], n)
+            return
+        d = self.basis(pane)[local_axis]
+        self.set_pos_nm(self.pos_nm() + d * n * float(self.voxel_nm[AXES[pane.axis][local_axis]]))
 
     def _step_axis(self, axis: int, n: float) -> None:
         pos = list(self.state["position"])
@@ -683,6 +721,15 @@ class Viewer:
         """Supervoxel under a slice-pane point, read from the loaded tiles (the
         one drawn there; Neuroglancer picks from what it rendered)."""
         world = self.slice_world_nm(pane, x, y)
+        if self.oblique():
+            scales = self.scales["segmentation"]
+            for level in range(self._level_xy("segmentation", pane), len(scales)):
+                groups = self._oblique_groups("segmentation", level, world[None, :])
+                data = self.tiles.get(groups[0][0]) if groups else None
+                if data is not None:
+                    pal, idx = data
+                    return int(pal[idx[groups[0][2][0], groups[0][3][0]]]) or None
+            return None
         u, v, w = AXES[pane.axis]
         scales = self.scales["segmentation"]
         start = self._seg_level(pane)
@@ -908,22 +955,32 @@ class Viewer:
         elif code == "Space":
             self._command("cycle_layout", {"reverse": shift})
         elif code in ("ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"):
-            if shift:
-                axis = (0, 1, 0) if code in ("ArrowLeft", "ArrowRight") else (1, 0, 0)
-                sign = -1 if code in ("ArrowLeft", "ArrowUp") else 1
-                self._rotate_about(axis, sign * math.pi / 180 * 5)
+            lr = code in ("ArrowLeft", "ArrowRight")
+            sign = -1 if code in ("ArrowLeft", "ArrowUp") else 1
+            if shift and pane.axis is not None:
+                # Rotate the cross-sections about the pane's down / right axis.
+                self._rotate_sections(pane, 1 if lr else 0, sign * math.pi / 180 * 5)
+            elif shift:
+                self._rotate_about((0, 1, 0) if lr else (1, 0, 0), sign * math.pi / 180 * 5)
             else:
-                u, v, _ = AXES[slice_pane.axis]
-                self._step_axis(u if code in ("ArrowLeft", "ArrowRight") else v,
-                                -1 if code in ("ArrowLeft", "ArrowUp") else 1)
+                self._step_pane(slice_pane, 0 if lr else 1, sign)
         elif code in ("Comma", "Period"):
             n = 1000 if (shift and alt and ctrl) else 10 if shift else 1
-            self._step_axis(AXES[slice_pane.axis][2], -n if code == "Comma" else n)
+            self._step_pane(slice_pane, 2, -n if code == "Comma" else n)
         elif k == "z":
-            self.state["projectionOrientation"] = snap_quat(self.state["projectionOrientation"])
-            self._touch(["3d"])
+            if pane.axis is not None:          # snap the cross-sections to the volume axes
+                self.state["crossSectionOrientation"] = snap_quat(
+                    self.state.get("crossSectionOrientation") or IDENTITY)
+                self._touch()
+            else:
+                self.state["projectionOrientation"] = snap_quat(self.state["projectionOrientation"])
+                self._touch(["3d"])
         elif k in ("r", "e"):
-            self._rotate_about((0, 0, 1), (1 if k == "r" else -1) * math.pi / 180 * 5)
+            angle = (1 if k == "r" else -1) * math.pi / 180 * 5
+            if pane.axis is not None:
+                self._rotate_sections(pane, 2, angle)
+            else:
+                self._rotate_about((0, 0, 1), angle)
         elif k == "s":
             self._command("toggle", {"key": "showSlices"})
         elif k == "a":
@@ -1500,9 +1557,112 @@ class Viewer:
             alpha[roots == 0] = 0
         return rgb, alpha
 
+    # ------------------------------------------------------------------ rotated cross-sections
+
+    def _level_xy(self, layer: str, pane: Pane) -> int:
+        """`_level` for a rotated section, which samples the xy tiles."""
+        px = self.px_nm(pane)
+        best = 0
+        for i, sc in enumerate(self.scales[layer]):
+            if min(sc.resolution[0], sc.resolution[1]) <= px * 1.0001:
+                best = i
+        return best
+
+    def _oblique_groups(self, layer: str, level: int, world: np.ndarray):
+        """[(key, pixels, rows, cols)]: the xy tiles at one scale holding the
+        points `world` (P, 3 nm), each with the indices of its points and
+        their positions inside the tile. A rotated section crosses many z
+        sections, so it samples each from that section's xy tile."""
+        sc = self.scales[layer][level]
+        res = np.asarray(sc.resolution, dtype=np.float64)
+        vox = np.floor(world / res).astype(np.int64)
+        inside = np.all((vox >= np.asarray(sc.lo)) & (vox < np.asarray(sc.hi)), axis=1)
+        pix = np.flatnonzero(inside)
+        if not pix.size:
+            return []
+        shp = tile_shape(sc.resolution, 0, 1)
+        vv = vox[pix]
+        tu, tv, iz = vv[:, 0] // shp[0], vv[:, 1] // shp[1], vv[:, 2]
+        span = [int(a.max() - a.min() + 1) for a in (iz, tu, tv)]
+        code = ((iz - iz.min()) * span[1] + (tu - tu.min())) * span[2] + (tv - tv.min())
+        _, first, inv = np.unique(code, return_index=True, return_inverse=True)
+        order = np.argsort(inv, kind="stable")
+        bounds = np.cumsum(np.bincount(inv))[:-1]
+        mip = level + self._mip_offset[layer]
+        out = []
+        for f, sel in zip(first, np.split(order, bounds)):
+            a, b, z = int(tu[f]), int(tv[f]), int(iz[f])
+            key = (layer, mip, "xy", z, a, b, shp)
+            out.append((key, pix[sel], vv[sel, 1] - b * shp[1], vv[sel, 0] - a * shp[0]))
+        return out
+
+    def _oblique_layer(self, layer: str, pane: Pane, world: np.ndarray, wants: list, put) -> None:
+        """Draw one layer of a rotated section: coarser scales under the
+        finest wherever its tiles are still loading."""
+        nlev = len(self.scales[layer])
+        level = self._level_xy(layer, pane)
+        fine = self._oblique_groups(layer, level, world)
+        missing = [g for g in fine if not self.tiles.has(g[0])]
+        passes = []
+        if missing:
+            for lv in range(min(nlev - 1, level + 3), level, -1):
+                passes.append(self._oblique_groups(layer, lv, world))
+            if passes:
+                wants.extend(g[0] for g in passes[0] if not self.tiles.has(g[0]))
+            wants.extend(g[0] for g in sorted(missing, key=lambda g: -len(g[1])))
+        passes.append(fine)
+        for groups in passes:
+            for key, pix, rows, cols in groups:
+                data = self.tiles.get(key)
+                if data is not None:
+                    put(key, data, pix, rows, cols)
+
+    def _compose_oblique(self, pane: Pane) -> np.ndarray:
+        W, H = pane.px
+        U, V, _ = self.basis(pane)
+        s = self.px_nm(pane)
+        xs = (np.arange(W) + 0.5 - W / 2) * s
+        ys = (np.arange(H) + 0.5 - H / 2) * s
+        world = (self.pos_nm()[None, None, :] + ys[:, None, None] * V[None, None, :]
+                 + xs[None, :, None] * U[None, None, :]).reshape(-1, 3)
+        cfg = self.state["settings"]
+        wants = []
+        gray = np.zeros(H * W, dtype=np.uint8)
+        if cfg["image"]["visible"]:
+            def put_image(key, data, pix, rows, cols):
+                gray[pix] = data[rows, cols]
+            self._oblique_layer("image", pane, world, wants, put_image)
+        base = gray.astype(np.float32) * float(cfg["image"]["opacity"])
+        if not cfg["segmentation"]["visible"]:
+            self.tiles.want(wants)
+            return np.repeat(base.astype(np.uint8).reshape(H, W, 1), 3, axis=2)
+        pals = self._view_pals[pane.name] = {}
+        gidx = np.zeros(H * W, dtype=np.int32)
+        premul, alphas, count = [np.zeros((1, 3), np.float32)], [np.zeros(1, np.float32)], [1]
+
+        def put_seg(key, data, pix, rows, cols):
+            pal, idx = data
+            pals[key] = pal
+            lut = self._tile_lut(key, pal)
+            if lut is None:
+                return
+            rgb, alpha = lut
+            gidx[pix] = idx[rows, cols].astype(np.int32) + count[0]
+            premul.append(rgb * (255.0 * alpha)[:, None])
+            alphas.append(alpha)
+            count[0] += len(alpha)
+        self._oblique_layer("segmentation", pane, world, wants, put_seg)
+        self.tiles.want(wants)
+        a = np.concatenate(alphas)[gidx]
+        out = np.concatenate(premul).astype(np.float32)[gidx]
+        out += (base * (1 - a))[:, None]
+        return out.astype(np.uint8).reshape(H, W, 3)
+
     def _compose_slice(self, pane: Pane) -> np.ndarray:
         """The pane's image (H, W, 3) uint8, from whatever tiles are loaded,
         coarser scales standing in for missing finer ones."""
+        if self.oblique():
+            return self._compose_oblique(pane)
         W, H = pane.px
         pos = self.pos_nm()
         cfg = self.state["settings"]
@@ -1598,15 +1758,9 @@ class Viewer:
             n = 0.375 * min(W, H)
             dr.line([(cx, cy), (cx + n, cy)], fill=AXIS_RGB[u], width=1)
             dr.line([(cx, cy), (cx, cy + n)], fill=AXIS_RGB[v], width=1)
-        pos = self.pos_nm()
-        px = self.px_nm(pane)
-        half = self.voxel_nm[w] / 2
-
         def to_px(p):
-            p = np.asarray(p, dtype=np.float64)
-            if abs(p[w] - pos[w]) > half:
-                return None
-            return (W / 2 + (p[u] - pos[u]) / px, H / 2 + (p[v] - pos[v]) / px)
+            q = self.slice_screen(pane, p)
+            return None if q is None else (q[0] * pane.scale, q[1] * pane.scale)
 
         def dot(p, col, r=5, outline=None):
             q = to_px(p)
@@ -1669,12 +1823,16 @@ class Viewer:
                 xy.slice_rgb = self._compose_slice(xy)
             em_tile, ext = xy.slice_rgb, self._plane_extent()
         planes = []
+        if em_tile is not None and self.oblique():      # rotated: drawn along its basis
+            planes.append((em_tile, ext, self.basis(self.panes["xy"])))
+            em_tile = None
         if cfg["showSlices"]:
             s_nm = float(self.state["crossSectionScale"]) * self.canonical_nm
             for name in ("xz", "yz"):
                 p = self.panes[name]
                 if name in self.layout_panes and p.slice_rgb is not None:
-                    planes.append((p.slice_rgb, (p.css[0] * s_nm, p.css[1] * s_nm), AXES[name]))
+                    planes.append((p.slice_rgb, (p.css[0] * s_nm, p.css[1] * s_nm),
+                                   self.basis(p) if self.oblique() else AXES[name]))
         s = self.session
         markers = [(p.position_nm, (1, 0.15, 0.15, 1)) for p in s.multicut.groups[0]]
         markers += [(p.position_nm, (0.25, 0.35, 1, 1)) for p in s.multicut.groups[1]]
@@ -1778,6 +1936,7 @@ class Viewer:
             "slice_px": list(xy.px), "render_ms": dict(self.perf),
             "gl": None if self.gl is None else self.gl.ctx.info.get("GL_RENDERER"),
             "gl_error": self.gl_error,
+            "oblique": self.oblique(),
             "loading": {"tiles": self.tiles.pending(), "meshes": len(self._mesh_futs),
                         "tile_errors": self.tiles.failures, "last_error": self.tiles.last_error},
             "state": self._snapshot(),

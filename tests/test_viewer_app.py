@@ -17,7 +17,7 @@ import pytest
 from ngllib.proofread.app import slices
 from ngllib.proofread.app.server import App, Server, WebSocket, make_handler
 from ngllib.proofread.app.slices import AXES, Scale, tile_shape
-from ngllib.proofread.app.viewer import Pane, Viewer, quat_mat, snap_quat
+from ngllib.proofread.app.viewer import Pane, Viewer, quat_axis, quat_mat, snap_quat
 
 
 # ---------------------------------------------------------------- tiles
@@ -145,6 +145,47 @@ def test_slice_world_round_trip():
     assert np.allclose(p, v.pos_nm())
     q = v.slice_world_nm(pane, 210, 150)
     assert math.isclose(q[0] - p[0], 10 * 1.7 * 4.0)
+
+
+def test_rotated_sections_map_screen_and_world_both_ways():
+    v = bare_viewer()
+    assert not v.oblique()
+    v.state["crossSectionOrientation"] = [0.0, 0.0, 0.0, -1.0]       # also the identity
+    assert not v.oblique()
+    v.state["crossSectionOrientation"] = quat_axis((1 / math.sqrt(2), 1 / math.sqrt(2), 0.0), 0.4)
+    assert v.oblique()
+    for axis in ("xy", "xz", "yz"):
+        pane = Pane(axis)
+        pane.css = (320, 240)
+        U, V, N = v.basis(pane)
+        assert np.allclose(np.array([U, V, N]) @ np.array([U, V, N]).T, np.eye(3))
+        for x, y in ((0, 0), (160, 120), (300, 17)):
+            q = v.slice_screen(pane, v.slice_world_nm(pane, x, y))
+            assert q is not None and np.allclose(q, (x, y))
+        off = v.slice_world_nm(pane, 10, 10) + N * 30.0          # beyond half a section
+        assert v.slice_screen(pane, off) is None
+
+
+def test_rotated_section_samples_each_point_from_its_own_xy_tile():
+    v = bare_viewer()
+    v.state["crossSectionOrientation"] = quat_axis((1.0, 0.0, 0.0), 0.5)   # tilts through z
+    pane = Pane("xy")
+    pane.css = (200, 150)
+    U, V, _ = v.basis(pane)
+    xs, ys = np.meshgrid(np.arange(200) - 100.0, np.arange(150) - 75.0)
+    world = (v.pos_nm() + (xs.reshape(-1, 1) * U + ys.reshape(-1, 1) * V) * 1.7 * 4.0)
+    groups = v._oblique_groups("image", 0, world)
+    seen = np.zeros(len(world), int)
+    res = np.array([8.0, 8.0, 40.0])
+    for key, pix, rows, cols in groups:
+        layer, mip, axis, z, tu, tv, shp = key
+        assert (layer, mip, axis) == ("image", 1, "xy")
+        seen[pix] += 1
+        vox = np.floor(world[pix] / res).astype(int)
+        assert (vox[:, 2] == z).all()
+        assert (vox[:, 0] == tu * shp[0] + cols).all() and (vox[:, 1] == tv * shp[1] + rows).all()
+    assert (seen == 1).all()
+    assert len({k[3] for k, *_ in groups}) > 3                   # it really crosses sections
 
 
 def test_snap_quat_is_axis_aligned():

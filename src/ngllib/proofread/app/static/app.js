@@ -177,7 +177,7 @@ function attachInput(name, canvas) {
     send({ t: "down", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
     const p = panes[name];
     // Shift+drag does not pan a slice; Alt+drag may move an annotation instead.
-    if (p && PANE_UV[name] && e.button === 0 && !e.shiftKey && !e.altKey && p.view) {
+    if (p && PANE_UV[name] && e.button === 0 && !e.shiftKey && !e.altKey && p.view && !(ui && ui.oblique)) {
       const q = pos(e);
       p.drag = { x0: q.x, y0: q.y, pos0: (p.pred || p.view).slice(0, 3), s: p.view[3], moved: false };
     }
@@ -571,15 +571,15 @@ const KEYS = [
     ["1 – 9", "Toggle layer visibility"], ["Ctrl+1 – 9", "Layer controls"],
     ["h", "Help"], ["Space / Shift+Space", "Cycle layout"], ["g", "Switch multicut group"], ["i / u", "Segmentation opacity − / +"],
     ["x", "Dismiss status message"], ["Ctrl+Shift+J", "Show JSON state"]]],
-  ["All data panels", [["Arrow keys", "x / y ± 1"], [", / .", "z ∓ 1 (Shift ×10)"], ["z", "Snap 3D orientation"],
-    ["Ctrl+= / Ctrl+−", "Zoom in / out"], ["r / e", "Rotate about z"], ["Shift+arrows", "Rotate about x / y"],
+  ["All data panels", [["Arrow keys", "x / y ± 1"], [", / .", "z ∓ 1 (Shift ×10)"], ["z", "Snap to the nearest axis-aligned orientation"],
+    ["Ctrl+= / Ctrl+−", "Zoom in / out"], ["r / e", "Rotate about the view normal"], ["Shift+arrows", "Rotate about the view x / y"],
     ["m", "Two-point merge mode"], ["c", "Two-point cut mode"], ["Ctrl+S", "Shatter (show supervoxels)"],
     ["Wheel", "z ± 1 (Shift ×10, Ctrl+Shift ×100); zoom in 3D"], ["Ctrl+wheel", "Zoom"], ["Double click", "Select / deselect segment"],
     ["Ctrl+click", "Place a point for the armed tool (multicut, find path, annotation)"],
     ["Right click", "Move to mouse position"], ["Ctrl+right click", "Select annotation"],
     ["Alt+drag", "Move annotation"], ["Ctrl+Alt+right click", "Delete annotation"],
     ["Ctrl+Shift+click", "Refresh mesh"], ["Esc", "Cancel tool"]]],
-  ["Slice view", [["Drag", "Translate"]]],
+  ["Slice view", [["Drag", "Translate"], ["Shift+drag", "Rotate"]]],
   ["Perspective view", [["Drag", "Rotate"], ["Shift+drag", "Translate"]]],
 ];
 
