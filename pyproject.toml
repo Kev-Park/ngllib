@@ -50,4 +50,4 @@ include = ["ngllib*"]
 [tool.setuptools.package-data]
 # viewer/ is the committed Neuroglancer build served to headless Chromium
 # (see scripts/build_viewer.sh). Flat directory, so no recursive glob.
-ngllib = ["config.json", "viewer/*"]
+ngllib = ["config.json", "viewer/*", "proofread/app/static/*"]

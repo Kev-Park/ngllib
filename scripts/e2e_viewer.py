@@ -1,0 +1,416 @@
+"""End-to-end test of the proofreading viewer through a real browser.
+
+Starts the viewer server in-process, drives the page with Playwright like a
+proofreader (mouse, wheel, keys, buttons), and checks what changes: frames,
+the viewer state, segment lists, tool status lines, edits. Prints PASS/FAIL
+per check, writes results JSON and screenshots to --out.
+
+    PYTHONPATH=<ngllib>/src python scripts/e2e_viewer.py --out DIR [--dataset public]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import traceback
+
+import numpy as np
+
+RESULTS: list[dict] = []
+
+
+def check(name, ok, **detail):
+    RESULTS.append({"check": name, "ok": bool(ok), **detail})
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  {json.dumps(detail, default=str)[:300]}", flush=True)
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--dataset", default="public")
+    ap.add_argument("--width", type=int, default=1600)
+    ap.add_argument("--height", type=int, default=950)
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+
+    from playwright.sync_api import sync_playwright
+
+    from ngllib.proofread.app.server import serve
+
+    last_ui = {}
+    srv, app = serve("127.0.0.1", 0, dataset=args.dataset, edits="local",
+                     record=os.path.join(args.out, "session.jsonl"))
+    orig_sink = app._sink
+
+    def sink(kind, payload):
+        if kind == "ui":
+            last_ui.clear()
+            last_ui.update(payload)
+        orig_sink(kind, payload)
+    app.viewer.sink = sink
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    t_start = time.monotonic()
+    page_errors = []
+
+    def ui():
+        return dict(last_ui)
+
+    def wait(cond, timeout=30.0, step=0.05):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            try:
+                v = cond()
+            except Exception:  # noqa: BLE001
+                v = None
+            if v:
+                return v
+            time.sleep(step)
+        return None
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page(viewport={"width": args.width, "height": args.height})
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.on("console", lambda m: page_errors.append(m.text) if m.type == "error" else None)
+        page.goto(url)
+
+        def shot(name):
+            page.screenshot(path=os.path.join(args.out, f"{len(RESULTS):02d}_{name}.png"))
+
+        def box(name):
+            return page.locator(f'.pane[data-pane="{name}"] canvas').bounding_box()
+
+        def seq(name):
+            return page.evaluate(f"(window.__viewer.panes['{name}']||{{}}).seq||0")
+
+        def stats(name):
+            return page.evaluate(f"""(() => {{
+                const c = window.__viewer.panes['{name}'].canvas;
+                const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                let s = 0, s2 = 0, nz = 0, n = d.length / 4;
+                for (let i = 0; i < d.length; i += 4) {{ const g = (d[i] + d[i+1] + d[i+2]) / 3; s += g; s2 += g*g; if (g > 8) nz++; }}
+                const m = s / n; return {{mean: m, std: Math.sqrt(s2 / n - m*m), nonblack: nz / n, w: c.width, h: c.height}};
+            }})()""")
+
+        def status():
+            return (ui().get("status") or {}).get("text", "")
+
+        def pos():
+            return ui().get("position")
+
+        def center(name):
+            b = box(name)
+            return b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
+
+        def settle(name, timeout=60):
+            """Wait for the pane to stop changing (all visible tiles loaded)."""
+            last = -1
+            stable_since = time.monotonic()
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < timeout:
+                s = seq(name)
+                loading = ui().get("loading", {})
+                busy = loading.get("tiles", 0) if name != "3d" else loading.get("meshes", 0)
+                if s != last:
+                    last, stable_since = s, time.monotonic()
+                elif time.monotonic() - stable_since > 0.8 and not busy:
+                    return True
+                time.sleep(0.05)
+            return False
+
+        # ---------------------------------------------------------- startup
+        ok = wait(lambda: seq("xy") > 0 and seq("3d") > 0, 120)
+        check("frames arrive in both panes", ok, seconds=round(time.monotonic() - t_start, 2),
+              error=(ui().get("error")))
+        if not ok:
+            shot("startup_fail")
+            raise SystemExit(1)
+        settle("xy")
+        st = stats("xy")
+        check("xy pane shows EM", st["std"] > 15 and st["nonblack"] > 0.9, **st)
+        wait(lambda: ui().get("loading", {}).get("meshes", 1) == 0, 90)
+        settle("3d")
+        st3 = stats("3d")
+        check("3d pane shows the selected neuron", st3["nonblack"] > 0.01, **st3)
+        b = box("xy")
+        check("pane canvas matches its CSS size", abs(stats("xy")["w"] - round(b["width"])) <= 1,
+              canvas=stats("xy")["w"], css=b["width"])
+        shot("startup")
+
+        # ---------------------------------------------------------- navigation
+        cx, cy = center("xy")
+        p0 = pos()
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.mouse.move(cx + 50, cy + 30, steps=5)
+        page.mouse.up()
+        wait(lambda: pos() != p0, 5)
+        p1 = pos()
+        xs = ui()["crossSectionScale"]
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        check("drag translates the slice (content follows the mouse)",
+              abs(dx + 50 * xs) < 2 * xs + 1 and abs(dy + 30 * xs) < 2 * xs + 1, dx=dx, dy=dy, xs=xs)
+
+        z0 = pos()[2]
+        t0 = time.monotonic()
+        s0 = seq("xy")
+        page.mouse.move(cx, cy)
+        page.mouse.wheel(0, 100)
+        wait(lambda: pos()[2] != z0, 5)
+        wait(lambda: seq("xy") > s0, 5)
+        lat = time.monotonic() - t0
+        check("wheel steps z by one section", abs(pos()[2] - z0 - 1) < 1e-6, dz=pos()[2] - z0)
+        check("wheel -> new frame latency < 250 ms", lat < 0.25, seconds=round(lat, 3))
+        z0 = pos()[2]
+        page.keyboard.down("Shift")
+        page.mouse.wheel(0, -100)
+        page.keyboard.up("Shift")
+        wait(lambda: pos()[2] != z0, 5)
+        check("Shift+wheel steps 10 sections", abs(pos()[2] - z0 + 10) < 1e-6, dz=pos()[2] - z0)
+
+        xs0 = ui()["crossSectionScale"]
+        page.keyboard.down("Control")
+        page.mouse.wheel(0, -100)
+        page.keyboard.up("Control")
+        wait(lambda: ui()["crossSectionScale"] != xs0, 5)
+        check("Ctrl+wheel zooms in", ui()["crossSectionScale"] < xs0, before=xs0, after=ui()["crossSectionScale"])
+
+        z0 = pos()[2]
+        page.keyboard.press("Period")
+        wait(lambda: pos()[2] != z0, 5)
+        check("'.' steps z +1", abs(pos()[2] - z0 - 1) < 1e-6)
+        x0 = pos()[0]
+        page.keyboard.press("ArrowRight")
+        wait(lambda: pos()[0] != x0, 5)
+        check("ArrowRight steps x +1", abs(pos()[0] - x0 - 1) < 1e-6)
+
+        p0 = pos()
+        page.mouse.click(cx + 100, cy, button="right")
+        wait(lambda: pos() != p0, 5)
+        xs = ui()["crossSectionScale"]
+        check("right click moves to the mouse position", abs(pos()[0] - p0[0] - 100 * xs) < 2 * xs + 1,
+              dx=pos()[0] - p0[0], expect=100 * xs)
+        page.mouse.click(cx - 100, cy, button="right")
+
+        # 3D
+        c3 = center("3d")
+        q0 = ui()["state"]["projectionOrientation"]
+        page.mouse.move(*c3)
+        page.mouse.down()
+        page.mouse.move(c3[0] + 80, c3[1], steps=5)
+        page.mouse.up()
+        wait(lambda: ui()["state"]["projectionOrientation"] != q0, 5)
+        check("3d drag rotates", ui()["state"]["projectionOrientation"] != q0)
+        ps0 = ui()["projectionScale"]
+        page.mouse.move(*c3)
+        page.mouse.wheel(0, 100)
+        wait(lambda: ui()["projectionScale"] != ps0, 5)
+        check("3d wheel zooms", ui()["projectionScale"] > ps0)
+
+        # ---------------------------------------------------------- undo / redo of the viewer state
+        time.sleep(0.6)
+        before = ui()["projectionScale"]
+        page.keyboard.press("Control+z")
+        wait(lambda: ui()["projectionScale"] != before, 5)
+        check("Ctrl+Z undoes the last view change", ui()["projectionScale"] != before)
+        page.keyboard.press("Control+Shift+z")
+        wait(lambda: ui()["projectionScale"] == before, 5)
+        check("Ctrl+Shift+Z redoes it", ui()["projectionScale"] == before)
+
+        # ---------------------------------------------------------- hover and select
+        settle("xy")
+        b = box("xy")
+        samples = []
+        for gy in np.linspace(0.2, 0.8, 7):
+            for gx in np.linspace(0.2, 0.8, 7):
+                x, y = b["x"] + gx * b["width"], b["y"] + gy * b["height"]
+                page.mouse.move(x, y)
+                h = wait(lambda: (ui().get("hover") or None), 1.0)
+                if h and h.get("root"):
+                    samples.append((x, y, h["sv"], h["root"]))
+        roots = {}
+        for x, y, sv, root in samples:
+            roots.setdefault(root, []).append((x, y, sv))
+        check("hover reads supervoxel -> segment", len(samples) > 10, samples=len(samples), roots=len(roots))
+        hov_txt = page.locator(".ltab .hov").inner_text()
+        check("layer tab shows the hovered id", len(hov_txt) > 0, text=hov_txt)
+
+        selected = set(s["id"] for s in ui()["segments"] if s["visible"])
+        cand = [r for r in roots if r not in selected]
+        target = max(cand, key=lambda r: len(roots[r])) if cand else None
+        if target:
+            x, y, _ = roots[target][0]
+            page.mouse.dblclick(x, y)
+            ok = wait(lambda: target in [s["id"] for s in ui()["segments"] if s["visible"]], 5)
+            check("double click selects a segment", ok, segment=target)
+            wait(lambda: ui().get("loading", {}).get("meshes", 1) == 0, 60)
+            settle("3d")
+            shot("selected")
+            page.mouse.dblclick(x, y)
+            ok = wait(lambda: target in [s["id"] for s in ui()["segments"] if not s["visible"]], 5)
+            check("double click again hides it", ok)
+            page.mouse.dblclick(x, y)
+            wait(lambda: target in [s["id"] for s in ui()["segments"] if s["visible"]], 5)
+
+        # ---------------------------------------------------------- keys / toggles
+        page.mouse.move(cx, cy)
+        sl = ui()["settings"]["showSlices"]
+        page.keyboard.press("s")
+        wait(lambda: ui()["settings"]["showSlices"] != sl, 5)
+        check("'s' toggles slices", ui()["settings"]["showSlices"] != sl)
+        page.keyboard.press("s")
+        page.keyboard.press("Space")
+        ok = wait(lambda: page.locator(".pane").count() == 4, 5)
+        check("space cycles to the 4panel layout", ok, layout=ui().get("layout"))
+        if ok:
+            time.sleep(1.5)
+            settle("xz", 30)
+            stz = stats("xz")
+            check("xz pane renders", stz["std"] > 10, **stz)
+            shot("4panel")
+        for _ in range(3):
+            if ui().get("layout") == "xy-3d":
+                break
+            page.keyboard.press("Space")
+            wait(lambda: False, 0.4)
+        wait(lambda: ui().get("layout") == "xy-3d", 5)
+        page.keyboard.press("h")
+        check("'h' opens the keybinding help", page.locator("#dialog-backdrop:not(.hidden)").count() == 1)
+        page.keyboard.press("Escape")
+        page.locator("#dlg-close").click() if page.locator("#dialog-backdrop:not(.hidden)").count() else None
+
+        # ---------------------------------------------------------- merge
+        page.mouse.move(cx, cy)
+        page.keyboard.press("m")
+        ok = wait(lambda: status() == "Merge mode activated.", 5)
+        check("'m' -> Merge mode activated.", ok, status=status())
+        page.keyboard.press("m")
+        wait(lambda: "deactivated" in status(), 5)
+        check("'m' again cancels", "deactivated" in status(), status=status())
+
+        sel = [s["id"] for s in ui()["segments"] if s["visible"]]
+        a_root = sel[0] if sel else None
+        pts_a = roots.get(a_root, [])
+        others = [r for r in roots if r != a_root and len(roots[r]) >= 1]
+        if pts_a and others:
+            b_root = max(others, key=lambda r: len(roots[r]))
+            xa, ya, _ = pts_a[0]
+            xb, yb, _ = roots[b_root][0]
+            page.keyboard.press("m")
+            page.mouse.click(xa, ya)
+            ok = wait(lambda: "as source for merge" in status(), 10)
+            check("merge: first click picks the source", ok, status=status())
+            t0 = time.monotonic()
+            page.mouse.click(xb, yb)
+            ok = wait(lambda: status() in ("Merge done.",) or "failed" in status(), 60)
+            check("merge: second click merges", status() == "Merge done.", status=status(),
+                  seconds=round(time.monotonic() - t0, 2))
+            segs = ui()["segments"]
+            check("merged segment replaces the pieces", any(s["local"] for s in segs) and a_root not in [s["id"] for s in segs],
+                  segments=[s["id"] for s in segs])
+            wait(lambda: ui().get("loading", {}).get("meshes", 1) == 0, 60)
+            settle("3d")
+            settle("xy")
+            shot("merged")
+            page.locator("#more-btn").click()
+            page.locator('#more-menu a[data-act="undo-edit"]').click()
+            ok = wait(lambda: status() == "Undone.", 30)
+            check("undo edit restores the pieces", ok and a_root in [s["id"] for s in ui()["segments"]], status=status())
+            page.keyboard.press("Escape")
+        else:
+            check("merge: found two segments to merge", False, roots=len(roots))
+
+        # ---------------------------------------------------------- multicut
+        sel = [s["id"] for s in ui()["segments"] if s["visible"]]
+        root = sel[0] if sel else None
+        mpts = roots.get(root, [])
+        far = None
+        if len(mpts) >= 2:
+            far = max(((p, q) for i, p in enumerate(mpts) for q in mpts[i + 1:]),
+                      key=lambda pq: (pq[0][0] - pq[1][0]) ** 2 + (pq[0][1] - pq[1][1]) ** 2)
+        if far and far[0][2] != far[1][2]:
+            page.locator("#controls-btn").click()
+            page.locator("#sp-tabs span", has_text="Graph").click()
+            page.locator('button[title^="Set split point"]').click()
+            wait(lambda: ui().get("tool") == "multicut", 5)
+            check("Set split point arms the multicut tool", ui().get("tool") == "multicut")
+            page.keyboard.down("Control")
+            page.mouse.click(far[0][0], far[0][1])
+            page.keyboard.up("Control")
+            ok = wait(lambda: len(ui()["proofread"]["multicut"]["red"]) == 1, 10)
+            check("Ctrl+click sets a red point", ok, status=status())
+            page.keyboard.press("g")
+            wait(lambda: ui()["proofread"]["multicut"]["active"] == "blue", 5)
+            page.keyboard.down("Control")
+            page.mouse.click(far[1][0], far[1][1])
+            page.keyboard.up("Control")
+            ok = wait(lambda: len(ui()["proofread"]["multicut"]["blue"]) == 1, 10)
+            check("g then Ctrl+click sets a blue point", ok, status=status())
+            settle("xy")
+            shot("multicut_points")
+            t0 = time.monotonic()
+            page.locator('button[title="Perform Multi-Cut"]').click()
+            ok = wait(lambda: status() == "Split done." or "failed" in status(), 120)
+            check("Perform Multi-Cut splits the segment", status() == "Split done.", status=status(),
+                  seconds=round(time.monotonic() - t0, 2))
+            wait(lambda: ui().get("loading", {}).get("meshes", 1) == 0, 90)
+            settle("3d")
+            settle("xy")
+            shot("multicut_done")
+            page.locator('button[title="Undo the last merge / split"]').click()
+            wait(lambda: status() == "Undone.", 30)
+            check("undo the split", status() == "Undone.", status=status())
+
+            # find path between the same two points
+            page.locator('button[title^="Select source and target"]').click()
+            wait(lambda: ui().get("tool") == "path", 5)
+            for p in far:
+                page.keyboard.down("Control")
+                page.mouse.click(p[0], p[1])
+                page.keyboard.up("Control")
+                time.sleep(0.3)
+            ok = wait(lambda: len(ui()["proofread"]["path"]["points"]) == 2, 10)
+            check("find path: Ctrl+click source and target", ok, status=status())
+            page.locator('button[title="Find path"]').click()
+            ok = wait(lambda: ui()["proofread"]["path"]["nm"] is not None or "failed" in status(), 60)
+            check("find path draws a path", bool(ui()["proofread"]["path"]["nm"]), status=status())
+            settle("3d")
+            shot("path")
+            page.locator('button[title="Clear"]').click()
+            page.keyboard.press("Escape")
+        else:
+            check("multicut: found two points on one segment", False, points=len(mpts))
+
+        # ---------------------------------------------------------- robustness
+        page.set_viewport_size({"width": 1100, "height": 700})
+        s0 = seq("xy")
+        ok = wait(lambda: seq("xy") > s0 and abs(stats("xy")["w"] - round(box("xy")["width"])) <= 1, 10)
+        check("resizing the window re-renders at the new size", ok, w=stats("xy")["w"], css=box("xy")["width"])
+        page.reload()
+        ok = wait(lambda: page.evaluate("(window.__viewer.panes['xy']||{}).seq||0") > 0, 30)
+        check("page reload reconnects", ok)
+        check("no page errors", not page_errors, errors=page_errors[:5])
+        shot("final")
+        browser.close()
+    rec = os.path.join(args.out, "session.jsonl")
+    lines = sum(1 for _ in open(rec, encoding="utf-8")) if os.path.exists(rec) else 0
+    check("session recorded", lines > 50, lines=lines)
+    srv.shutdown()
+    app.viewer.stop()
+    with open(os.path.join(args.out, "results.json"), "w") as f:
+        json.dump(RESULTS, f, indent=1, default=str)
+    n_ok = sum(r["ok"] for r in RESULTS)
+    print(f"== {n_ok}/{len(RESULTS)} passed", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        traceback.print_exc()
+        raise SystemExit(2)

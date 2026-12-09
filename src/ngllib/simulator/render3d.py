@@ -62,21 +62,61 @@ class MeshRenderer:
 
         return device_kwargs()
 
+    @classmethod
+    def _create_context(cls, moderngl):
+        """A standalone GL 3.3 context, portable across the machines it runs on.
+
+        Linux: headless EGL, on the GPU the job was assigned (resolved through
+        the EGL/CUDA mapping, which also accepts CUDA UUID assignments). A
+        machine with NO assignment (a proofreader's Linux desktop) may fall
+        back to the platform default if EGL is unusable; an ASSIGNED GPU that
+        cannot be mapped still fails loudly -- silently rendering on another
+        GPU was a real bug once (co-pane, 2026-10-01). Windows and macOS have
+        no EGL: they get the native WGL / CGL context.
+        NGL_GL_BACKEND=egl|default forces a choice.
+        """
+        import sys
+
+        forced = os.environ.get("NGL_GL_BACKEND")
+        linux = sys.platform.startswith("linux")
+        # require=330: macOS only hands out a core profile when asked for one.
+        if forced == "default" or (forced is None and not linux):
+            return moderngl.create_context(standalone=True, require=330)
+        try:
+            return moderngl.create_context(standalone=True, backend="egl",
+                                           **cls._egl_device_kw())
+        except Exception:
+            assigned = ("CUDA_VISIBLE_DEVICES" in os.environ
+                        or "NGL_EGL_DEVICE" in os.environ)
+            if forced == "egl" or assigned:
+                raise
+            return moderngl.create_context(standalone=True, require=330)
+
+    def resize(self, width: int, height: int) -> None:
+        """Render target size in pixels (the interactive viewer's panes
+        follow the window; the RL panes never change)."""
+        width, height = max(1, int(width)), max(1, int(height))
+        if self.fbo is not None and (width, height) == (self.width, self.height):
+            return
+        if self.fbo is not None:
+            self.fbo.release()
+            self._color.release()
+            self._depth.release()
+        self.width, self.height = width, height
+        self._color = self.ctx.texture((width, height), 4)
+        self._depth = self.ctx.depth_texture((width, height))
+        self.fbo = self.ctx.framebuffer(
+            color_attachments=[self._color], depth_attachment=self._depth)
+
     def __init__(self, width: int, height: int,
                  mesh_budget_bytes: int | None = None):
         import moderngl
 
         self._moderngl = moderngl
-        self.width, self.height = width, height
-        # Resolve assignments through EGL/CUDA mapping rather than assuming
-        # enumeration indices match. This also accepts CUDA UUID assignments.
-        self.ctx = moderngl.create_context(
-            standalone=True, backend="egl", **self._egl_device_kw())
+        self.ctx = self._create_context(moderngl)
         self.ctx.enable(moderngl.DEPTH_TEST)
-        self._color = self.ctx.texture((width, height), 4)
-        self._depth = self.ctx.depth_texture((width, height))
-        self.fbo = self.ctx.framebuffer(
-            color_attachments=[self._color], depth_attachment=self._depth)
+        self.fbo = None
+        self.resize(width, height)
         self.prog = self.ctx.program(
             vertex_shader="""#version 330
                 uniform mat4 mvp;
@@ -142,6 +182,10 @@ class MeshRenderer:
         self._line_vbo = self.ctx.buffer(reserve=6 * 7 * 4)
         self._line_vao = self.ctx.vertex_array(
             self.line_prog, [(self._line_vbo, "3f 4f", "pos", "col")])
+        self._ov_cap = 64 * 7 * 4
+        self._ov_vbo = self.ctx.buffer(reserve=self._ov_cap)
+        self._ov_vao = self.ctx.vertex_array(
+            self.line_prog, [(self._ov_vbo, "3f 4f", "pos", "col")])
         # EM plane textures, one per tile SHAPE ever seen (fine tile, coarse
         # tile, pick_depth's 2x2 dummy -- a handful per run), each rewritten.
         self._plane_tex: dict[tuple[int, int], object] = {}
@@ -290,11 +334,15 @@ class MeshRenderer:
 
     def render(self, root_id, position_nm, quat, zoom_nm,
                color, em_tile=None, em_extent_nm=None,
-               em_gain: float = 1.0) -> np.ndarray:
+               em_gain: float = 1.0, axis_lines: bool = True,
+               markers=(), polylines=()) -> np.ndarray:
         """Full 3D pane: mesh(es) + section plane + axis lines. (H, W, 3) uint8.
 
         `root_id` is one id or a sequence of them; `color` is correspondingly
-        one RGB triple or one per id.
+        one RGB triple or one per id. `markers` are (xyz_nm, rgba) points
+        drawn as small 3D crosses (multicut points, annotations); `polylines`
+        are (points_nm (n, 3), rgba) paths (find path). Both are drawn over
+        the meshes, as Neuroglancer draws annotations.
         """
         view, proj = self._matrices(position_nm, quat, zoom_nm)
         mvp = (proj @ view).astype("f4")
@@ -320,21 +368,51 @@ class MeshRenderer:
             self._draw_plane(mvp_b, pos, em_tile, em_extent_nm,
                              (0.2 + abs(ldir[2]) * 0.8) * em_gain)
 
-        # Axis lines, one-sided toward +axis.
-        al = zoom_nm * (min(self.width, self.height) / self.height) / 4.0
         self.ctx.enable(self._moderngl.BLEND)
-        verts = []
-        for i, col in enumerate([(1, 0, 0, 0.5), (0, 1, 0, 0.5),
-                                 (0, 0, 1, 0.5)]):
-            a = np.zeros(3); a[i] = al
-            verts += [*pos, *col, *(pos + a), *col]
-        self._line_vbo.write(np.array(verts, dtype="f4").tobytes())
         self.line_prog["mvp"].write(mvp_b)
-        self._line_vao.render(mode=1)  # LINES
+        if axis_lines:
+            # Axis lines, one-sided toward +axis.
+            al = zoom_nm * (min(self.width, self.height) / self.height) / 4.0
+            verts = []
+            for i, col in enumerate([(1, 0, 0, 0.5), (0, 1, 0, 0.5),
+                                     (0, 0, 1, 0.5)]):
+                a = np.zeros(3); a[i] = al
+                verts += [*pos, *col, *(pos + a), *col]
+            self._line_vbo.write(np.array(verts, dtype="f4").tobytes())
+            self._line_vao.render(mode=1)  # LINES
+        overlay = self._overlay_vertices(markers, polylines, zoom_nm)
+        if overlay.size:
+            # Over the meshes, as annotations are: no depth test.
+            # Same fixed-buffer rule as the axis lines: grown (orphaned) only
+            # when a frame needs more room, never allocated per frame.
+            self.ctx.disable(self._moderngl.DEPTH_TEST)
+            data = overlay.tobytes()
+            if len(data) > self._ov_cap:
+                self._ov_cap = max(len(data), 2 * self._ov_cap)
+                self._ov_vbo.orphan(self._ov_cap)
+            self._ov_vbo.write(data)
+            self._ov_vao.render(mode=1, vertices=overlay.size // 7)
+            self.ctx.enable(self._moderngl.DEPTH_TEST)
         self.ctx.disable(self._moderngl.BLEND)
 
         px = np.frombuffer(self.fbo.read(components=4), dtype=np.uint8)
         return px.reshape(self.height, self.width, 4)[::-1, :, :3].copy()
+
+    @staticmethod
+    def _overlay_vertices(markers, polylines, zoom_nm) -> np.ndarray:
+        """LINES vertices (x y z r g b a) for 3D crosses and path segments."""
+        verts = []
+        r = zoom_nm / 120.0                       # cross arm: a fixed fraction of the view
+        for xyz, col in markers:
+            p = np.asarray(xyz, dtype="f4")
+            for axis in range(3):
+                d = np.zeros(3, "f4"); d[axis] = r
+                verts += [*(p - d), *col, *(p + d), *col]
+        for pts, col in polylines:
+            pts = np.asarray(pts, dtype="f4").reshape(-1, 3)
+            for a, b in zip(pts[:-1], pts[1:]):
+                verts += [*a, *col, *b, *col]
+        return np.asarray(verts, dtype="f4")
 
     def pick_depth(self, root_id, position_nm, quat, zoom_nm,
                    plane_extent_nm=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

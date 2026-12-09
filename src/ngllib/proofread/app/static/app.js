@@ -1,0 +1,584 @@
+// Front end of the proofreading viewer. Rendering, picking and every state
+// change happen in the Python engine; this page lays out FlyWire's controls,
+// forwards raw input, and draws the frames it gets back.
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids) if (k !== null && k !== undefined) e.append(k);
+  return e;
+};
+
+let ws = null;
+let ui = null;
+let spTab = "Rendering";
+let spOpen = false;
+const panes = {};          // name -> {div, canvas, ctx, scalebar}
+let paneOrder = [];
+let maximized = null;
+let hoverPane = null;
+let pendingMove = null;
+let statusTimer = null;
+let toastTimer = null;
+
+// ------------------------------------------------------------------ socket
+
+function send(msg) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+}
+const cmd = (name, args = {}) => send({ t: "cmd", name, args });
+
+function connect() {
+  $("conn").classList.remove("hidden");
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    $("conn").classList.add("hidden");
+    send({ t: "hello" });
+    sendResize();
+  };
+  ws.onclose = () => { $("conn").textContent = "Disconnected from the viewer, reconnecting..."; $("conn").classList.remove("hidden"); setTimeout(connect, 1000); };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      const m = JSON.parse(ev.data);
+      if (m.t === "ui") onUI(m);
+      return;
+    }
+    onFrame(ev.data);
+  };
+}
+
+function onFrame(buf) {
+  const bytes = new Uint8Array(buf);
+  const n = bytes[0];
+  const name = new TextDecoder().decode(bytes.subarray(1, 1 + n));
+  const seq = new DataView(buf, 1 + n, 4).getUint32(0);
+  const blob = new Blob([bytes.subarray(5 + n)], { type: "image/jpeg" });
+  createImageBitmap(blob).then((bmp) => {
+    const p = panes[name];
+    if (p) {
+      if (p.canvas.width !== bmp.width || p.canvas.height !== bmp.height) {
+        p.canvas.width = bmp.width; p.canvas.height = bmp.height;
+      }
+      p.ctx.drawImage(bmp, 0, 0);
+      p.seq = seq;
+    }
+    bmp.close();
+    send({ t: "ack", pane: name });
+  }).catch(() => send({ t: "ack", pane: name }));
+}
+
+// ------------------------------------------------------------------ panes
+
+function paneLabel(name) { return name === "3d" ? "3d" : name; }
+
+function buildPanes(layout, names) {
+  const host = $("panels");
+  host.innerHTML = "";
+  for (const k of Object.keys(panes)) delete panes[k];
+  const shown = maximized && names.includes(maximized) ? [maximized] : names;
+  host.className = shown.length === 1 ? "single" : (shown.length === 4 ? "l4panel" : "xy-3d");
+  for (const name of shown) {
+    const canvas = el("canvas", { tabindex: 0 });
+    const div = el("div", { class: "pane", "data-pane": name });
+    div.style.gridArea = shown.length === 1 ? "only" : (name === "3d" ? "p3d" : name);
+    div.append(canvas);
+    const btns = el("div", { class: "pbtns" },
+      el("button", { title: "Maximize / restore this panel", onclick: () => { maximized = maximized ? null : name; buildPanes(ui.layout, ui.panes); } }, "◻"),
+      el("button", { title: "Toggle 4panel layout", onclick: () => { maximized = null; cmd("layout", { layout: ui.layout === "4panel" ? "xy-3d" : "4panel" }); } }, "◱"));
+    div.append(btns);
+    let scalebar = null;
+    if (name === "3d") {
+      const cb = el("input", { type: "checkbox", onchange: () => cmd("toggle", { key: "showSlices" }) });
+      div.append(el("label", { class: "slices" }, "Slices ", cb));
+    } else {
+      scalebar = el("div", { class: "scalebar" }, el("span"), el("div", { class: "bar" }));
+      div.append(scalebar);
+      if (shown.length > 2) div.append(el("span", { class: "label" }, name));
+    }
+    host.append(div);
+    panes[name] = { div, canvas, ctx: canvas.getContext("2d"), scalebar, seq: 0 };
+    attachInput(name, canvas);
+  }
+  paneOrder = shown;
+  requestAnimationFrame(sendResize);
+}
+
+function sendResize() {
+  const sizes = {};
+  for (const [name, p] of Object.entries(panes)) {
+    const r = p.canvas.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) sizes[name] = [Math.round(r.width), Math.round(r.height)];
+  }
+  send({ t: "resize", panes: sizes, scale: 1 });
+}
+new ResizeObserver(() => sendResize()).observe($("panels"));
+
+// ------------------------------------------------------------------ input
+
+function mods(e) { return { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey, alt: e.altKey }; }
+
+function attachInput(name, canvas) {
+  const pos = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    canvas.focus({ preventScroll: true });
+    send({ t: "down", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
+    e.preventDefault();
+  });
+  canvas.addEventListener("pointerup", (e) => {
+    send({ t: "up", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    hoverPane = name;
+    // Coalesced to one message per animation frame.
+    const first = pendingMove === null;
+    pendingMove = { t: "move", pane: name, buttons: e.buttons, ...pos(e), ...mods(e) };
+    if (first) requestAnimationFrame(() => { if (pendingMove) send(pendingMove); pendingMove = null; });
+  });
+  canvas.addEventListener("pointerleave", () => send({ t: "leave", pane: name }));
+  canvas.addEventListener("dblclick", (e) => { send({ t: "dblclick", pane: name, ...pos(e), ...mods(e) }); e.preventDefault(); });
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    send({ t: "wheel", pane: name, dy: e.deltaY, ...pos(e), ...mods(e) });
+  }, { passive: false });
+}
+
+const typing = () => {
+  const a = document.activeElement;
+  return a && (a.tagName === "INPUT" && a.type !== "checkbox" && a.type !== "range" || a.tagName === "TEXTAREA" || a.tagName === "SELECT");
+};
+
+document.addEventListener("keydown", (e) => {
+  if (typing() || !$("dialog-backdrop").classList.contains("hidden")) {
+    if (e.key === "Escape") closeDialog();
+    return;
+  }
+  const ctrl = e.ctrlKey || e.metaKey;
+  const k = e.key.toLowerCase();
+  if (!ctrl && k === "h") { showHelp(); e.preventDefault(); return; }
+  if (ctrl && e.shiftKey && k === "j") { showJSON(); e.preventDefault(); return; }
+  if (ctrl && !["z", "s", "=", "+", "-", "_", "x"].includes(k)) return;   // leave browser shortcuts alone
+  if (["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.code) || ctrl) e.preventDefault();
+  send({ t: "key", key: e.key, code: e.code, ...mods(e) });
+});
+
+// ------------------------------------------------------------------ UI snapshot
+
+function fmt(v) { return Math.floor(v).toString(); }
+
+function onUI(m) {
+  if (m.error) {
+    $("conn").innerHTML = "";
+    $("conn").append(el("div", {}, "The viewer could not start:"), el("pre", {}, m.error),
+      el("div", { class: "hint" }, "If the dataset needs a CAVE token, set one with the account button."));
+    $("conn").classList.remove("hidden");
+    return;
+  }
+  const prev = ui;
+  ui = m;
+  if (!prev || prev.layout !== m.layout || JSON.stringify(prev.panes) !== JSON.stringify(m.panes)) buildPanes(m.layout, m.panes);
+  // top bar
+  $("voxel").textContent = m.voxel.map((v) => +v.toFixed(2)).join("×") + " nm³";
+  for (let i = 0; i < 3; i++) {
+    const inp = $("pos-" + i);
+    if (document.activeElement !== inp) inp.value = fmt(m.position[i]);
+  }
+  $("cursor").textContent = m.cursor ? `${fmt(m.cursor[0])}, ${fmt(m.cursor[1])}, ${fmt(m.cursor[2])}` : "";
+  $("undo-view").disabled = !m.can_undo;
+  $("redo-view").disabled = !m.can_redo;
+  const ds = $("dataset");
+  if (!prev || prev.dataset !== m.dataset || ds.options.length === 0) {
+    ds.innerHTML = "";
+    for (const [k, title] of Object.entries(m.datasets)) ds.append(el("option", { value: k, selected: k === m.dataset }, "Dataset: " + title));
+  }
+  const em = $("edit-mode");
+  em.textContent = m.edits === "remote" ? "edits: server" : "edits: sandboxed";
+  em.classList.toggle("remote", m.edits === "remote");
+  $("busy").textContent = m.busy ? m.busy + "…" : "";
+  $("busy").classList.toggle("hidden", !m.busy);
+  // layers: rebuilt only when their structure changes (a rebuild between
+  // mousedown and mouseup would swallow the click); the hover id updates in place
+  const tabKey = JSON.stringify([m.layers, m.deleted, m.settings.image.visible, m.settings.segmentation.visible, spOpen && spLayer()]);
+  if (tabKey !== lastTabKey) { renderLayerTabs(m); lastTabKey = tabKey; }
+  const hov = document.querySelector(".ltab .hov");
+  if (hov) hov.textContent = m.hover ? (m.hover.selected && m.hover.root ? `${m.hover.sv}→${m.hover.root}` : m.hover.sv) : "";
+  // panes: scale bars, slices checkbox, loading spinners
+  for (const [name, p] of Object.entries(panes)) {
+    if (p.scalebar) {
+      p.scalebar.classList.toggle("hidden", !m.settings.showScaleBar);
+      setScaleBar(p.scalebar, m.nm_per_css_px, p.canvas.getBoundingClientRect().width);
+    }
+    const cb = p.div.querySelector(".slices input");
+    if (cb) cb.checked = m.settings.showSlices;
+    p.div.classList.toggle("loading", name === "3d" ? m.loading.meshes > 0 : m.loading.tiles > 0);
+  }
+  // status line
+  if (!prev || prev.status.time !== m.status.time) showStatus(m.status.text);
+  if (spOpen && !sidePanelBusy()) {
+    const key = JSON.stringify([m.settings, m.segments, m.proofread, m.tool, m.timestamp, m.annotations, m.busy, m.edits, m.deleted]);
+    if (key !== lastSpKey) { renderSidePanel(); lastSpKey = key; }
+  }
+}
+let lastTabKey = null;
+let lastSpKey = null;
+
+function setScaleBar(sb, nmPerPx, width) {
+  const target = nmPerPx * width / 6;
+  const p = Math.pow(10, Math.floor(Math.log10(target)));
+  let nice = p;
+  for (const f of [1, 2, 5, 10]) if (f * p <= target) nice = f * p;
+  const label = nice >= 1000 ? `${+(nice / 1000).toFixed(2)} µm` : `${+nice.toFixed(1)} nm`;
+  sb.firstChild.textContent = label;
+  sb.lastChild.style.width = `${Math.round(nice / nmPerPx)}px`;
+}
+
+function showStatus(text) {
+  const sb = $("statusbar");
+  clearTimeout(statusTimer);
+  if (!text) { sb.classList.add("hidden"); return; }
+  $("status-text").textContent = text;
+  sb.classList.remove("hidden");
+  statusTimer = setTimeout(() => sb.classList.add("hidden"), 8000);
+}
+
+function toast(text, action, onAction) {
+  const t = $("toast");
+  t.innerHTML = "";
+  t.append(text);
+  if (action) t.append(el("button", { onclick: () => { onAction(); t.classList.add("hidden"); } }, action));
+  t.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), 6000);
+}
+
+function renderLayerTabs(m) {
+  const host = $("layer-tabs");
+  host.innerHTML = "";
+  m.layers.forEach((L, i) => {
+    if (m.deleted.includes(L.key)) return;
+    const on = m.settings[L.key].visible;
+    const tab = el("div", { class: "ltab" + (on ? "" : " off") + (spOpen && spLayer() === L.key ? " selected" : ""), title: "Click: toggle visibility. Ctrl+click: layer options." },
+      el("span", { class: "num" }, String(i + 1)), el("span", { class: "name" }, L.name));
+    if (L.key === "segmentation") tab.append(el("span", { class: "hov" }));
+    const x = el("span", { class: "x", title: "Delete layer" }, "×");
+    x.addEventListener("click", (e) => {
+      e.stopPropagation();
+      cmd("delete_layer", { layer: L.key });
+      toast(`${L.name} layer deleted.`, "Undo?", () => cmd("restore_layer", { layer: L.key }));
+    });
+    tab.append(x);
+    tab.addEventListener("click", (e) => {
+      if (e.ctrlKey || e.metaKey) { openSidePanel(L.key); return; }
+      cmd("layer_visible", { layer: L.key });
+    });
+    host.append(tab);
+  });
+}
+
+// ------------------------------------------------------------------ side panel
+
+function spLayer() { return $("sp-layer").value || "segmentation"; }
+
+function openSidePanel(layer) {
+  spOpen = true;
+  $("sidepanel").classList.remove("hidden");
+  renderSidePanel(true);
+  if (layer) { $("sp-layer").value = layer; renderSidePanel(true); }
+  lastTabKey = null;
+  requestAnimationFrame(sendResize);
+}
+function closeSidePanel() { spOpen = false; lastTabKey = null; $("sidepanel").classList.add("hidden"); requestAnimationFrame(sendResize); }
+
+let spDrag = false;
+document.addEventListener("pointerup", () => { spDrag = false; });
+function sidePanelBusy() {
+  const a = document.activeElement;
+  return spDrag || (a && $("sp-body").contains(a) && (a.tagName === "INPUT" && a.type === "text" || a.tagName === "TEXTAREA"));
+}
+
+function slider(label, layer, key, value) {
+  const val = el("span", { class: "val" }, (+value).toFixed(2));
+  const r = el("input", { type: "range", min: 0, max: 1, step: 0.01, value });
+  r.addEventListener("pointerdown", () => { spDrag = true; });
+  r.addEventListener("input", () => { val.textContent = (+r.value).toFixed(2); cmd("set", { layer, key, value: +r.value }); });
+  return el("div", { class: "row" }, el("label", {}, label), r, val);
+}
+function check(label, layer, key, value) {
+  const c = el("input", { type: "checkbox", checked: value, onchange: () => cmd("set", { layer, key, value: c.checked }) });
+  return el("div", { class: "row" }, c, el("label", {}, label));
+}
+function btn(text, title, onclick, cls = "", disabled = false) {
+  return el("button", { title, onclick, class: cls, disabled }, text);
+}
+function copy(text, what) {
+  navigator.clipboard?.writeText(text).then(() => toast(`Copied ${what}.`), () => toast("Copy failed (clipboard unavailable)."));
+}
+
+function renderSidePanel(force) {
+  if (!ui) return;
+  const layerSel = $("sp-layer");
+  const cur = layerSel.value;
+  layerSel.innerHTML = "";
+  ui.layers.forEach((L, i) => { if (!ui.deleted.includes(L.key)) layerSel.append(el("option", { value: L.key }, `${i + 1} - ${L.name}`)); });
+  layerSel.value = cur || "segmentation";
+  if (!layerSel.value) layerSel.value = "segmentation";
+  const layer = spLayer();
+  const tabs = layer === "segmentation" ? ["Rendering", "Graph", "Annotations"] : ["Rendering"];
+  if (!tabs.includes(spTab)) spTab = tabs[0];
+  const th = $("sp-tabs");
+  th.innerHTML = "";
+  for (const t of tabs) th.append(el("span", { class: t === spTab ? "sel" : "", onclick: () => { spTab = t; renderSidePanel(true); } }, t));
+  const body = $("sp-body");
+  const scroll = body.parentElement.scrollTop;
+  body.innerHTML = "";
+  const s = ui.settings;
+  if (layer === "image") {
+    body.append(el("div", { class: "sec" }, "Rendering"), slider("Opacity", "image", "opacity", s.image.opacity));
+  } else if (spTab === "Rendering") {
+    const g = s.segmentation;
+    body.append(el("div", { class: "sec" }, "Rendering"),
+      slider("Opacity (on)", "segmentation", "selectedAlpha", g.selectedAlpha),
+      slider("Opacity (off)", "segmentation", "notSelectedAlpha", g.notSelectedAlpha),
+      slider("Saturation", "segmentation", "saturation", g.saturation),
+      check("Load meshes", "segmentation", "meshes", g.meshes),
+      check("Highlight on hover", "segmentation", "hoverHighlight", g.hoverHighlight),
+      check("Hide segment ID 0", "segmentation", "hideSegmentZero", g.hideSegmentZero));
+    const add = el("input", { class: "text", placeholder: "Enter segment IDs", spellcheck: "false" });
+    const doAdd = () => { const ids = add.value.split(/[^0-9]+/).filter(Boolean); if (ids.length) cmd("add_segments", { ids }); add.value = ""; };
+    add.addEventListener("keydown", (e) => { if (e.key === "Enter") doAdd(); });
+    const segs = ui.segments;
+    const allVis = segs.length > 0 && segs.every((x) => x.visible);
+    const allCb = el("input", { type: "checkbox", checked: allVis, title: "Show / hide all", onchange: () => cmd("all_visible", { value: allCb.checked }) });
+    body.append(el("div", { class: "sec" }, `Segments (${segs.filter((x) => x.visible).length}/${segs.length})`),
+      el("div", { class: "row" }, add, btn("+", "Add", doAdd)),
+      el("div", { class: "row" }, allCb,
+        btn("Copy all", "Copy all segment IDs", () => copy(segs.map((x) => x.id).join(", "), "all segment IDs")),
+        btn("Copy visible", "Copy visible segment IDs", () => copy(segs.filter((x) => x.visible).map((x) => x.id).join(", "), "visible segment IDs")),
+        btn("Clear", "Remove all segments (Ctrl+Shift+X)", () => cmd("clear_segments"))));
+    const list = el("div", { class: "seglist" });
+    for (const x of segs) {
+      const cb = el("input", { type: "checkbox", checked: x.visible, onchange: () => cmd("segment_visible", { id: x.id, value: cb.checked }) });
+      const col = el("input", { type: "color", value: x.color, title: "Segment colour", onchange: () => cmd("segment_color", { id: x.id, color: col.value }) });
+      const id = el("span", { class: "id", title: "Click to copy" + (x.local ? " (sandboxed edit result)" : ""), onclick: () => copy(x.id, "segment ID") }, x.id + (x.local ? " *" : ""));
+      id.style.background = x.color;
+      list.append(el("div", { class: "seg" }, cb, col, id, el("button", { class: "rm", title: "Remove", onclick: () => cmd("remove_segment", { id: x.id }) }, "×")));
+    }
+    body.append(list);
+  } else if (spTab === "Graph") {
+    renderGraphTab(body);
+  } else {
+    renderAnnotationsTab(body);
+  }
+  body.parentElement.scrollTop = scroll;
+}
+
+function nm2vox(nm) { return nm.map((v, i) => Math.floor(v / ui.voxel[i])); }
+
+function renderGraphTab(body) {
+  const pr = ui.proofread;
+  const mc = pr.multicut;
+  const armed = ui.tool === "multicut";
+  const groupCol = mc.active === "red" ? "#ff6b6b" : "#7aa2ff";
+  const toggle = btn("●↔●", "Toggle Multi-Cut Group (g)", () => cmd("switch_group"));
+  toggle.style.color = groupCol;
+  body.append(el("div", { class: "sec" }, "Multicut"),
+    el("div", { class: "btnrow" },
+      btn("◦", "Set split point (then Ctrl+click on the segment)", () => cmd("split_point_tool"), armed ? "armed" : ""),
+      toggle,
+      btn("✔", "Perform Multi-Cut", () => cmd("multicut"), "", !(mc.red.length && mc.blue.length) || !!ui.busy),
+      btn("✖", "Abort", () => cmd("abort")),
+      btn("🔮", "Split preview", () => cmd("split_preview"), "", !(mc.red.length && mc.blue.length))));
+  const pts = el("div", { class: "pts" });
+  for (const p of mc.red) pts.append(el("div", { class: "red" }, nm2vox(p.nm).join(", ")));
+  for (const p of mc.blue) pts.append(el("div", { class: "blue" }, nm2vox(p.nm).join(", ")));
+  body.append(pts);
+  body.append(el("div", { class: "sec" }, "Multicut Opacity"),
+    slider("Surrounding segments:", "segmentation", "multicutOpacity", ui.settings.segmentation.multicutOpacity));
+  // Time control
+  const dt = el("input", { type: "datetime-local", class: "text", step: 1 });
+  if (ui.timestamp) {
+    const d = new Date(ui.timestamp * 1000);
+    dt.value = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  }
+  body.append(el("div", { class: "sec" }, "Time Control"),
+    el("div", { class: "row" }, dt,
+      btn("✔", "View the segmentation at this time", () => { if (dt.value) cmd("timestamp", { value: new Date(dt.value).getTime() / 1000 }); }),
+      btn("✖", "Back to the latest segmentation", () => cmd("timestamp", { value: null }))));
+  // Find path
+  const parmed = ui.tool === "path";
+  const pp = pr.path.points;
+  body.append(el("div", { class: "sec" }, "Find Path"),
+    el("div", { class: "btnrow" },
+      el("input", { type: "color", class: "swatch", value: "#ffff00", disabled: true, title: "Path colour" }),
+      btn("◦", "Select source and target (Ctrl+click two points)", () => cmd("path_tool"), parmed ? "armed" : ""),
+      btn("✔", "Find path", () => cmd("find_path"), "", pp.length !== 2),
+      btn("✖", "Clear", () => cmd("clear_path"))));
+  const ppl = el("div", { class: "pts" });
+  pp.forEach((p, i) => ppl.append(el("div", {}, (i ? "target " : "source ") + nm2vox(p.nm).join(", "))));
+  body.append(ppl, el("div", { class: "hint" }, "Select a source and target to find a (very rough) path between the two."));
+  // Sandboxed edit history (simulator only; FlyWire has no edit undo)
+  body.append(el("div", { class: "sec" }, "Edits"),
+    el("div", { class: "btnrow" },
+      btn("Undo edit", "Undo the last merge / split", () => cmd("undo_edit"), "", !!ui.busy),
+      btn("Redo edit", "Redo", () => cmd("redo_edit"), "", !!ui.busy)),
+    el("div", { class: "hint" }, ui.edits === "remote" ? "Edits are written to the server." : "Edits are sandboxed: nothing is written to the server."));
+}
+
+function renderAnnotationsTab(body) {
+  const anns = ui.annotations || [];
+  const armed = ui.tool === "annotation";
+  const file = el("input", { type: "file", accept: ".csv,text/csv", class: "hidden" });
+  file.addEventListener("change", async () => {
+    const text = await file.files[0].text();
+    const points = text.split(/\r?\n/).map((l) => l.split(/[,;\t]/).map(Number)).filter((r) => r.length >= 3 && r.slice(0, 3).every(Number.isFinite));
+    cmd("import_annotations", { points });
+  });
+  body.append(el("div", { class: "sec" }, "Annotations"),
+    el("div", { class: "btnrow" },
+      btn("• Point", "Point tool (then Ctrl+click)", () => cmd("annotation_tool"), armed ? "armed" : ""),
+      btn("Export CSV", "Download the annotations", () => {
+        const rows = ["x,y,z,segments"].concat(anns.map((a) => `${a.point.map((v) => Math.floor(v)).join(",")},${(a.segments || []).join(" ")}`));
+        download(new Blob([rows.join("\n")], { type: "text/csv" }), "annotations.csv");
+      }),
+      btn("Import CSV", "Load points from a CSV (x,y,z in voxels)", () => file.click())), file);
+  const list = el("div");
+  anns.forEach((a, i) => {
+    const row = el("div", { class: "ann", title: "Click to move here" },
+      el("span", {}, `${i + 1}.`), el("span", {}, a.point.map((v) => Math.floor(v)).join(", ")),
+      el("span", { class: "dim" }, (a.segments || []).join(" ")),
+      el("button", { class: "rm icon small", title: "Delete", onclick: (e) => { e.stopPropagation(); cmd("delete_annotation", { index: i }); } }, "×"));
+    row.addEventListener("click", () => cmd("set_position", { position: a.point }));
+    list.append(row);
+  });
+  body.append(list);
+}
+
+function download(blob, name) {
+  const a = el("a", { href: URL.createObjectURL(blob), download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+// ------------------------------------------------------------------ dialogs
+
+function openDialog(title, ...content) {
+  $("dlg-title").textContent = title;
+  const b = $("dlg-body");
+  b.innerHTML = "";
+  b.append(...content);
+  $("dialog-backdrop").classList.remove("hidden");
+}
+function closeDialog() { $("dialog-backdrop").classList.add("hidden"); }
+$("dlg-close").onclick = closeDialog;
+$("dialog-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $("dialog-backdrop")) closeDialog(); });
+
+const KEYS = [
+  ["Global", [["Ctrl+Z / Ctrl+Shift+Z", "Undo / redo (viewer state)"], ["l", "Recolor segments"], ["Ctrl+Shift+X", "Clear segments"],
+    ["s", "Toggle slices in 3D"], ["b", "Toggle scale bar"], ["a", "Toggle axis lines"], ["1 – 9", "Toggle layer visibility"],
+    ["h", "Help"], ["Space / Shift+Space", "Cycle layout"], ["g", "Switch multicut group"], ["i / u", "Segmentation opacity − / +"],
+    ["x", "Dismiss status message"], ["Ctrl+Shift+J", "Show JSON state"]]],
+  ["All data panels", [["Arrow keys", "x / y ± 1"], [", / .", "z ∓ 1 (Shift ×10)"], ["z", "Snap 3D orientation"],
+    ["Ctrl+= / Ctrl+−", "Zoom in / out"], ["r / e", "Rotate about z"], ["Shift+arrows", "Rotate about x / y"],
+    ["m", "Two-point merge mode"], ["c", "Two-point cut mode"], ["Ctrl+S", "Shatter (show supervoxels)"],
+    ["Wheel", "z ± 1 (Shift ×10, Ctrl+Shift ×100); zoom in 3D"], ["Ctrl+wheel", "Zoom"], ["Double click", "Select / deselect segment"],
+    ["Ctrl+click", "Place a point for the armed tool (multicut, find path, annotation)"],
+    ["Right click", "Move to mouse position"], ["Ctrl+Shift+click", "Refresh mesh"], ["Esc", "Cancel tool"]]],
+  ["Slice view", [["Drag", "Translate"]]],
+  ["Perspective view", [["Drag", "Rotate"], ["Shift+drag", "Translate"]]],
+];
+
+function showHelp() {
+  const parts = [];
+  for (const [title, rows] of KEYS) {
+    parts.push(el("h4", {}, title));
+    const t = el("table");
+    for (const [k, v] of rows) t.append(el("tr", {}, el("td", { class: "k" }, k), el("td", {}, v)));
+    parts.push(t);
+  }
+  openDialog("Keybindings", ...parts);
+}
+
+function showJSON() {
+  if (!ui) return;
+  const ta = el("textarea", { spellcheck: "false" });
+  ta.value = JSON.stringify(ui.state, null, 2);
+  openDialog("Viewer state (JSON)", ta, el("div", { class: "dlg-actions" },
+    el("button", { onclick: () => { try { cmd("set_state", { state: JSON.parse(ta.value) }); closeDialog(); } catch (e) { toast("Invalid JSON: " + e.message); } } }, "Apply"),
+    el("button", { onclick: () => copy(ta.value, "state JSON") }, "Copy")));
+}
+
+function showUser() {
+  const inp = el("input", { class: "text", placeholder: "Paste a CAVE token", spellcheck: "false" });
+  openDialog("Account",
+    el("div", { class: "hint" }, "FlyWire data needs a CAVE token. Get one (log in with your FlyWire account), then paste it here; it is saved to ~/.cloudvolume/secrets/cave-secret.json on this computer."),
+    el("div", { class: "row" }, el("a", { href: "https://global.daf-apis.com/auth/api/v1/create_token", target: "_blank", rel: "noopener" }, "Get a token")),
+    el("div", { class: "row" }, inp),
+    el("div", { class: "dlg-actions" }, el("button", { onclick: async () => {
+      const r = await fetch("/api/token", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: inp.value }) });
+      toast(r.ok ? "Token saved; restarting the viewer." : "Could not save the token.");
+      closeDialog();
+    } }, "Save")));
+}
+
+function screenshot() {
+  const list = paneOrder.map((n) => panes[n]).filter(Boolean);
+  if (!list.length) return;
+  const rects = list.map((p) => p.div.getBoundingClientRect());
+  const x0 = Math.min(...rects.map((r) => r.left)), y0 = Math.min(...rects.map((r) => r.top));
+  const x1 = Math.max(...rects.map((r) => r.right)), y1 = Math.max(...rects.map((r) => r.bottom));
+  const c = el("canvas"); c.width = x1 - x0; c.height = y1 - y0;
+  const ctx = c.getContext("2d");
+  list.forEach((p, i) => ctx.drawImage(p.canvas, rects[i].left - x0, rects[i].top - y0, rects[i].width, rects[i].height));
+  c.toBlob((b) => download(b, `screenshot-${new Date().toISOString().replace(/[:.]/g, "-")}.png`));
+}
+
+// ------------------------------------------------------------------ chrome wiring
+
+for (let i = 0; i < 3; i++) {
+  const inp = $("pos-" + i);
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const p = ui.position.slice();
+      const v = parseFloat(inp.value);
+      if (Number.isFinite(v)) { p[i] = v + 0.5; cmd("set_position", { position: p }); }
+      inp.blur();
+    } else if (e.key === "Escape") inp.blur();
+  });
+}
+$("copy-pos").onclick = () => ui && copy(ui.position.map(fmt).join(", "), "position");
+$("undo-view").onclick = () => cmd("undo_view");
+$("redo-view").onclick = () => cmd("redo_view");
+$("share").onclick = () => ui && copy(JSON.stringify(ui.state), "viewer state (JSON)");
+$("dataset").onchange = () => { send({ t: "switch_dataset", dataset: $("dataset").value }); ui = null; };
+$("controls-btn").onclick = () => (spOpen ? closeSidePanel() : openSidePanel());
+$("sp-close").onclick = closeSidePanel;
+$("sp-layer").onchange = () => renderSidePanel(true);
+$("user-btn").onclick = showUser;
+$("menu-btn").onclick = () => $("sidebar").classList.toggle("hidden");
+$("more-btn").onclick = (e) => { e.stopPropagation(); $("more-menu").classList.toggle("hidden"); };
+$("add-layer").onclick = () => {
+  if (!ui || !ui.deleted.length) { toast("Only deleted layers can be re-added in this viewer."); return; }
+  for (const k of ui.deleted) cmd("restore_layer", { layer: k });
+};
+document.addEventListener("click", () => $("more-menu").classList.add("hidden"));
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("[data-act]");
+  if (!a) return;
+  e.preventDefault();
+  $("sidebar").classList.add("hidden");
+  ({ help: showHelp, json: showJSON, screenshot, "refresh-meshes": () => cmd("refresh_meshes"),
+    "undo-edit": () => cmd("undo_edit"), "redo-edit": () => cmd("redo_edit") })[a.dataset.act]?.();
+});
+
+// Read-only handle for debugging and the end-to-end tests.
+window.__viewer = { panes, ui: () => ui };
+
+connect();

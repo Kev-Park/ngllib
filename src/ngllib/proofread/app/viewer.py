@@ -1,0 +1,1570 @@
+"""The interactive proofreading viewer: state, input bindings, data and frames.
+
+One engine thread owns everything mutable -- the viewer state, the GL context
+(EGL/WGL/CGL contexts are current on the thread that made them), the tile and
+mesh caches and the edit tools -- and the front end only posts messages to it
+and receives frames and UI snapshots back. Nothing here knows about HTTP.
+
+Input semantics are FlyWire's (Neuroglancer's default bindings plus the
+graph tools), from the 2026-11-30 survey (out/2026-11-30_flywire-ui-survey):
+
+  slice panes   drag translate, wheel z +-1 (Shift x10, Ctrl+Shift x100),
+                Ctrl+wheel zoom about the cursor, right click move-to,
+                double click select / deselect
+  3D pane       drag rotate, Shift+drag translate, wheel zoom, right click
+                move-to (mesh or slice under the cursor), double click select
+  tools         m merge, c cut (click two points), multicut and find path
+                place points with Ctrl+click while armed, g switch group,
+                Ctrl+S shatter, Esc cancel, Ctrl+Shift+click refresh mesh
+  global        Ctrl+Z / Ctrl+Shift+Z viewer-state undo / redo, space layout,
+                arrows x/y +-1, ,/. z -+1, Ctrl+=/- zoom, r/e rotate,
+                s slices, a axis lines, b scale bar, l recolor,
+                Ctrl+Shift+X clear segments, i/u segmentation opacity, x
+                dismiss status, 1-9 toggle layer, h help
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import logging
+import math
+import multiprocessing
+import os
+import queue
+import threading
+import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import asdict
+from typing import Any, Callable
+
+import numpy as np
+
+from ...dataset import DatasetSpec
+from ...simulator.colors import segment_colors
+from ..chunkedgraph import EditError
+from ..session import Pick, ProofreadingSession, apply_edit
+from .slices import AXES, TileCache, read_scales, tile_shape
+
+logger = logging.getLogger(__name__)
+
+EM_BOSSDB = "precomputed://https://bossdb-open-data.s3.amazonaws.com/flywire/fafbv14"
+DATASETS: dict[str, dict[str, Any]] = {
+    "public": {
+        "title": "Public Release 783",
+        "image_name": "Maryland (USA)-image",
+        "seg_name": "Public Release 783-segmentation",
+        "em": EM_BOSSDB,
+        "seg": "graphene://middleauth+https://prodv1.flywire-daf.com/segmentation/1.0/flywire_public",
+        # Static export of the same roots: much faster meshes than graphene's.
+        "mesh": "precomputed://gs://flywire_v141_m783",
+        "voxel_nm": (4.0, 4.0, 40.0),
+        # The bossdb EM's mip 0 (4 nm) is an empty placeholder; data starts at 8 nm.
+        "em_min_mip": 1,
+        "writable": False,
+        "start": {"position": [174232.0, 68224.0, 3870.0], "crossSectionScale": 1.0,
+                  "projectionScale": 20000.0, "segments": ["720575940629945091"]},
+    },
+    "sandbox": {
+        "title": "Sandbox",
+        "image_name": "Maryland (USA)-image",
+        "seg_name": "Sandbox-segmentation-FOR PRACTICE ONLY",
+        "em": EM_BOSSDB,
+        "seg": "graphene://https://minnie.microns-daf.com/segmentation/table/fly_training_v2_x1",
+        "mesh": None,
+        "voxel_nm": (4.0, 4.0, 40.0),
+        "em_min_mip": 1,
+        "writable": True,
+        "start": {"position": [158581.0, 72226.0, 2189.0], "crossSectionScale": 1.0,
+                  "projectionScale": 20000.0, "segments": []},
+    },
+}
+
+LAYOUTS = ("xy-3d", "4panel", "xy", "3d")
+PANES = {"xy-3d": ("xy", "3d"), "4panel": ("xy", "xz", "3d", "yz"),
+         "xy": ("xy",), "3d": ("3d",), "xz": ("xz",), "yz": ("yz",)}
+AXIS_RGB = ((255, 0, 0), (0, 255, 0), (0, 0, 255))     # x, y, z lines (NG colours)
+IDENTITY = [0.0, 0.0, 0.0, 1.0]
+CLICK_SLOP_PX = 4
+
+
+def default_settings() -> dict[str, Any]:
+    return {
+        "image": {"visible": True, "opacity": 1.0},
+        "segmentation": {"visible": True, "selectedAlpha": 0.5, "notSelectedAlpha": 0.0,
+                         "saturation": 1.0, "objectAlpha": 1.0, "meshes": True,
+                         "hideSegmentZero": True, "hoverHighlight": True,
+                         "colorSeed": 0, "segmentColors": {}, "multicutOpacity": 0.3},
+        "showSlices": True, "showAxisLines": True, "showScaleBar": True,
+    }
+
+
+def visible(segments) -> list[str]:
+    return [str(s) for s in segments if not str(s).startswith("!")]
+
+
+# ---------------------------------------------------------------------------
+# quaternions ([x, y, z, w], Neuroglancer order)
+
+def quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return [aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz]
+
+
+def quat_axis(axis, angle):
+    s = math.sin(angle / 2)
+    return [axis[0] * s, axis[1] * s, axis[2] * s, math.cos(angle / 2)]
+
+
+def quat_norm(q):
+    n = math.sqrt(sum(c * c for c in q)) or 1.0
+    return [c / n for c in q]
+
+
+def quat_mat(q) -> np.ndarray:
+    x, y, z, w = quat_norm(q)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def snap_quat(q):
+    """Nearest axis-aligned orientation (Neuroglancer's `z` snap)."""
+    m = quat_mat(q)
+    out = np.zeros((3, 3))
+    used = set()
+    for col in range(3):
+        order = np.argsort(-np.abs(m[:, col]))
+        row = next(int(r) for r in order if int(r) not in used)
+        used.add(row)
+        out[row, col] = np.sign(m[row, col]) or 1.0
+    if np.linalg.det(out) < 0:
+        out[:, 2] *= -1
+    t = np.trace(out)
+    if t > -0.999:
+        w = math.sqrt(max(0.0, 1 + t)) / 2
+        return quat_norm([(out[2, 1] - out[1, 2]) / (4 * w), (out[0, 2] - out[2, 0]) / (4 * w),
+                          (out[1, 0] - out[0, 1]) / (4 * w), w])
+    i = int(np.argmax(np.diag(out)))
+    v = [0.0, 0.0, 0.0]
+    v[i] = 1.0
+    return quat_axis(v, math.pi)
+
+
+# ---------------------------------------------------------------------------
+
+
+class Pane:
+    """A data panel as the client lays it out: CSS size and render scale."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.css = (1, 1)
+        self.scale = 1.0
+        self.seq = 0
+        self.inflight = 0
+        self.slice_rgb = None          # last composed slice (no overlays), for the 3D plane
+
+    @property
+    def px(self) -> tuple[int, int]:
+        return (max(1, int(round(self.css[0] * self.scale))),
+                max(1, int(round(self.css[1] * self.scale))))
+
+    @property
+    def axis(self) -> str | None:
+        return self.name if self.name in AXES else None
+
+
+class Recorder:
+    """Every input, command, state change and edit, one JSON object per line."""
+
+    def __init__(self, path: str, frames_dir: str | None = None):
+        self._f = open(path, "a", encoding="utf-8", buffering=1)
+        self.frames_dir = frames_dir
+        if frames_dir:
+            os.makedirs(frames_dir, exist_ok=True)
+        self.t0 = time.monotonic()
+
+    def write(self, kind: str, **data) -> None:
+        rec = {"t": time.time(), "mono": round(time.monotonic() - self.t0, 4), "kind": kind, **data}
+        self._f.write(json.dumps(rec, default=str) + "\n")
+
+    def frame(self, pane: str, seq: int, jpeg: bytes) -> None:
+        if self.frames_dir:
+            with open(os.path.join(self.frames_dir, f"{pane}_{seq:07d}.jpg"), "wb") as f:
+                f.write(jpeg)
+
+    def close(self) -> None:
+        self._f.close()
+
+
+def make_edits(spec: dict[str, Any], mode: str, token: str | None = None):
+    """LocalEdits (sandboxed, default) or RemoteEdits (writes to the server;
+    only for a dataset marked writable, i.e. FlyWire's Sandbox)."""
+    from cloudvolume import CloudVolume
+
+    from ..chunkedgraph import ChunkedGraph
+    from ..geometry import ChunkGeometry
+    from ..local import LocalEdits
+    from ..remote import RemoteEdits
+
+    remote = mode == "remote"
+    if remote and not spec.get("writable"):
+        raise ValueError(f"{spec['title']} is read-only; use local (sandboxed) edits")
+    graph = ChunkedGraph.from_source(spec["seg"], token, allow_writes=remote)
+    cv = CloudVolume(spec["seg"].replace("middleauth+", ""), use_https=True, progress=False)
+    geom = ChunkGeometry.from_cloudvolume(cv)
+    return RemoteEdits(graph, geom) if remote else LocalEdits(graph, geom)
+
+
+class Viewer:
+    """The engine. `post(msg)` from any thread; frames and UI snapshots go to
+    the `sink` callback (from the engine thread)."""
+
+    def __init__(self, dataset: str = "public", edits: str = "local", *,
+                 state: dict[str, Any] | None = None, record: str | None = None,
+                 record_frames: str | None = None, fetch_workers: int | None = None,
+                 jpeg_quality: int = 90, edits_backend=None):
+        if dataset not in DATASETS:
+            raise ValueError(f"dataset must be one of {sorted(DATASETS)}")
+        self.dataset_key = dataset
+        self.spec = DATASETS[dataset]
+        self.edit_mode = edits
+        self._edits_backend = edits_backend
+        self._start_state = state
+        self.recorder = Recorder(record, record_frames) if record else None
+        cpus = os.cpu_count() or 4
+        self._fetch_workers = fetch_workers or max(2, min(6, cpus // 2))
+        self.jpeg_quality = int(jpeg_quality)
+        self.sink: Callable[[str, Any], None] | None = None
+        self._inbox: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._running = False
+        self.ready = threading.Event()
+        self.error: str | None = None
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def start(self) -> None:
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name="viewer-engine", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+        self._inbox.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+        if self.recorder is not None:
+            self.recorder.close()
+
+    def post(self, msg: dict[str, Any]) -> None:
+        self._inbox.put(msg)
+
+    def _emit(self, kind: str, payload) -> None:
+        if self.sink is not None:
+            try:
+                self.sink(kind, payload)
+            except Exception as e:  # noqa: BLE001 - a dropped client must not kill the engine
+                logger.debug("sink failed: %s", e)
+
+    def _record(self, kind: str, **data) -> None:
+        if self.recorder is not None:
+            self.recorder.write(kind, **data)
+
+    # ------------------------------------------------------------------ setup (engine thread)
+
+    def _setup(self) -> None:
+        from ...simulator.em import Source, worker_mesh_warm
+        from ...simulator.render3d import MeshRenderer
+
+        spec = self.spec
+        self.voxel_nm = np.asarray(spec["voxel_nm"], dtype=np.float64)
+        self.canonical_nm = float(self.voxel_nm.min())
+        self.source = Source(DatasetSpec(em_url=spec["em"], seg_url=spec["seg"],
+                                         voxel_nm=tuple(spec["voxel_nm"]), mesh_url=spec["mesh"]))
+        self.scales = {"image": read_scales(spec["em"], "image")[spec.get("em_min_mip", 0):],
+                       "segmentation": read_scales(spec["seg"], "segmentation")}
+        self._mip_offset = {"image": spec.get("em_min_mip", 0), "segmentation": 0}
+        ctx = multiprocessing.get_context("spawn")
+        self._tile_pool = ProcessPoolExecutor(self._fetch_workers, mp_context=ctx)
+        self.tiles = TileCache(self._tile_pool, {"image": (spec["em"], "image"),
+                                                 "segmentation": (spec["seg"], "segmentation")},
+                               max_inflight=3 * self._fetch_workers)
+        self._mesh_pool = ProcessPoolExecutor(2, mp_context=ctx)
+        for _ in range(2):
+            self._mesh_pool.submit(worker_mesh_warm, self.source)
+        self.gl = MeshRenderer(64, 64)
+        logger.info("viewer GL: %s", self.gl.ctx.info.get("GL_RENDERER"))
+        self.edits = self._edits_backend or make_edits(spec, self.edit_mode)
+        self.session = ProofreadingSession(self.edits)
+        self._edit_pool = ThreadPoolExecutor(1, thread_name_prefix="viewer-edit")
+        self._edit_fut = None
+        self._io_pool = ThreadPoolExecutor(2, thread_name_prefix="viewer-io")
+        self._pick_em = None
+
+        st = {"position": [0.0, 0.0, 0.0], "crossSectionScale": 1.0, "projectionScale": 20000.0,
+              "projectionOrientation": list(IDENTITY), "layout": "xy-3d", "segments": [],
+              "annotations": [], **copy.deepcopy(spec["start"])}
+        st.update(copy.deepcopy(self._start_state or {}))
+        st.setdefault("settings", default_settings())
+        self.state = st
+        self.panes: dict[str, Pane] = {n: Pane(n) for n in ("xy", "xz", "yz", "3d")}
+        self._dirty: set[str] = set(self.panes)
+        self._ui_dirty = True
+        self._last_ui = 0.0
+        self.status = ("", 0.0)
+        self.cursor_nm = None
+        self.hover = None                # (sv, root) under the cursor
+        self._hover_pane = None
+        self._drag = None
+        self._tool = None                # armed Ctrl+click tool: "multicut" | "path" | "annotation"
+        self._history: list[dict] = []
+        self._future: list[dict] = []
+        self._committed = self._snapshot()
+        self._changed_at = 0.0
+        self._mesh_futs: dict[str, tuple[int, Any]] = {}
+        self._mesh_coarse: set[str] = set()
+        self._mesh_failed: dict[str, float] = {}
+        self._tile_roots: dict = {}       # seg tile key -> (edits version, roots)
+        self._roots_pending: dict = {}    # seg tile key -> mapping future
+        self._busy: str | None = None
+        self.deleted_layers: list[str] = []
+        self._record("start", dataset=self.dataset_key, edits=self.edit_mode, state=self.state)
+
+    # ------------------------------------------------------------------ loop
+
+    def _run(self) -> None:
+        try:
+            self._setup()
+        except Exception as e:  # noqa: BLE001 - reported to the client
+            logger.exception("viewer setup failed")
+            self.error = f"{type(e).__name__}: {e}"
+            self.ready.set()
+            self._emit("ui", {"error": self.error})
+            return
+        self.ready.set()
+        frame_interval = 1 / 60
+        last_frame = 0.0
+        while self._running:
+            timeout = 0.005 if (self._dirty or self.tiles.pending() or self._mesh_futs) else 0.05
+            msgs = []
+            try:
+                m = self._inbox.get(timeout=timeout)
+                msgs.append(m)
+                while True:
+                    msgs.append(self._inbox.get_nowait())
+            except queue.Empty:
+                pass
+            for m in msgs:
+                if m is None:
+                    return
+                try:
+                    self._handle(m)
+                except Exception as e:  # noqa: BLE001 - one bad message must not kill the viewer
+                    logger.exception("message %r failed", m)
+                    self._set_status(f"Error: {type(e).__name__}: {e}")
+            try:
+                self._poll()
+                now = time.monotonic()
+                if self._dirty and now - last_frame >= frame_interval:
+                    self._render_dirty()
+                    last_frame = now
+                self._commit_history(now)
+                if self._ui_dirty and now - self._last_ui > 1 / 30:
+                    self._emit("ui", self.ui())
+                    self._ui_dirty = False
+                    self._last_ui = now
+            except Exception as e:  # noqa: BLE001
+                logger.exception("engine tick failed")
+                self._set_status(f"Error: {type(e).__name__}: {e}")
+                time.sleep(0.05)
+
+    def _touch(self, panes=None) -> None:
+        self._dirty |= set(panes or self.panes)
+        self._ui_dirty = True
+        self._changed_at = time.monotonic()
+
+    def _set_status(self, text: str) -> None:
+        self.status = (text, time.time())
+        self._ui_dirty = True
+        if text:
+            self._record("status", text=text)
+
+    # ------------------------------------------------------------------ messages
+
+    def _handle(self, m: dict[str, Any]) -> None:
+        t = m.get("t")
+        if t == "ack":
+            p = self.panes.get(m.get("pane"))
+            if p is not None:
+                p.inflight = max(0, p.inflight - 1)
+            return
+        if t == "move":                    # the bulk of a recording: keep it compact
+            self._record("move", pane=m.get("pane"), x=m.get("x"), y=m.get("y"),
+                         b=m.get("buttons", 0), s=int(bool(m.get("shift"))))
+        else:
+            self._record("input", **m)
+        if t == "resize":
+            for name, (w, h) in m.get("panes", {}).items():
+                if name in self.panes:
+                    self.panes[name].css = (max(1, int(w)), max(1, int(h)))
+                    self.panes[name].scale = float(m.get("scale", 1.0))
+                    self.panes[name].inflight = 0
+            self._touch()
+        elif t == "hello":
+            for p in self.panes.values():
+                p.inflight = 0
+            self._touch()
+        elif t in ("down", "up", "move", "dblclick", "wheel", "leave"):
+            self._mouse(m)
+        elif t == "key":
+            self._key(m)
+        elif t == "cmd":
+            self._command(m.get("name"), m.get("args") or {})
+
+    # ------------------------------------------------------------------ geometry
+
+    @property
+    def layout_panes(self) -> tuple[str, ...]:
+        return PANES.get(self.state["layout"], PANES["xy-3d"])
+
+    def pos_nm(self) -> np.ndarray:
+        return np.asarray(self.state["position"], dtype=np.float64) * self.voxel_nm
+
+    def set_pos_nm(self, nm) -> None:
+        self.state["position"] = [float(v) for v in np.asarray(nm, dtype=np.float64) / self.voxel_nm]
+        self._touch()
+
+    def px_nm(self, pane: Pane) -> float:
+        """nm per RENDERED pixel of a slice pane."""
+        return float(self.state["crossSectionScale"]) * self.canonical_nm / pane.scale
+
+    def slice_world_nm(self, pane: Pane, x_css: float, y_css: float) -> np.ndarray:
+        u, v, _ = AXES[pane.axis]
+        s = float(self.state["crossSectionScale"]) * self.canonical_nm
+        p = self.pos_nm().copy()
+        p[u] += (x_css - pane.css[0] / 2) * s
+        p[v] += (y_css - pane.css[1] / 2) * s
+        return p
+
+    # ------------------------------------------------------------------ mouse
+
+    def _mouse(self, m: dict[str, Any]) -> None:
+        t = m["t"]
+        pane = self.panes.get(m.get("pane"))
+        if t == "leave":
+            self._hover_pane = None
+            self.cursor_nm = None
+            self._set_hover(None)
+            return
+        if pane is None:
+            return
+        x, y = float(m.get("x", 0)), float(m.get("y", 0))
+        ctrl, shift, alt = bool(m.get("ctrl")), bool(m.get("shift")), bool(m.get("alt"))
+        if t == "move":
+            self._hover_pane = pane.name
+            self._mouse_move(pane, x, y, m)
+            return
+        if t == "wheel":
+            self._wheel(pane, x, y, float(m.get("dy", 0)), ctrl, shift, alt)
+            return
+        if t == "dblclick":
+            if not ctrl and not shift:
+                self._select_at(pane, x, y)
+            return
+        button = int(m.get("button", 0))
+        if t == "down":
+            if button == 2:
+                self._move_to(pane, x, y)
+                return
+            if button == 0:
+                self._drag = {"pane": pane.name, "x0": x, "y0": y, "x": x, "y": y,
+                              "moved": False, "ctrl": ctrl, "shift": shift, "alt": alt}
+            return
+        if t == "up" and button == 0 and self._drag is not None:
+            d, self._drag = self._drag, None
+            if not d["moved"] and d["pane"] == pane.name:
+                self._click(pane, x, y, d["ctrl"], d["shift"], d["alt"])
+
+    def _mouse_move(self, pane: Pane, x: float, y: float, m) -> None:
+        d = self._drag
+        if d is not None and int(m.get("buttons", 0)) & 1 and d["pane"] == pane.name:
+            dx, dy = x - d["x"], y - d["y"]
+            if not d["moved"] and math.hypot(x - d["x0"], y - d["y0"]) < CLICK_SLOP_PX:
+                return
+            d["moved"] = True
+            d["x"], d["y"] = x, y
+            shift = bool(m.get("shift"))
+            if pane.axis is not None:
+                if shift:
+                    self._set_status("Rotating a cross-section is not supported (axis-aligned slices only).")
+                else:
+                    self._translate_slice(pane, dx, dy)
+            elif shift:
+                self._translate_3d(pane, dx, dy)
+            else:
+                self._rotate_3d(dx, dy)
+            return
+        if d is not None and not (int(m.get("buttons", 0)) & 1):
+            self._drag = None
+        if pane.axis is not None:
+            self.cursor_nm = self.slice_world_nm(pane, x, y)
+            self._set_hover(self._sv_at(pane, x, y))
+        else:
+            self.cursor_nm = None
+            self._set_hover(None)
+        self._ui_dirty = True
+
+    def _set_hover(self, sv) -> None:
+        if sv is None or not sv:
+            new = None
+        else:
+            root = self._root_cached(sv)
+            new = (int(sv), root)
+        if new != self.hover:
+            old_root = self.hover[1] if self.hover else None
+            self.hover = new
+            self._ui_dirty = True
+            new_root = new[1] if new else None
+            if new_root != old_root and self.state["settings"]["segmentation"]["hoverHighlight"]:
+                self._touch([p for p in self.layout_panes if p != "3d"])
+            if new is not None:
+                pick = Pick(new[0], new[1] or 0, tuple(self.cursor_nm)) if self.cursor_nm is not None else None
+                if pick is not None:
+                    self.session.hover(pick)
+
+    def _root_cached(self, sv) -> int | None:
+        if self.edits.resolvable([sv]):
+            return int(self.edits.resolve([sv])[0]) or None
+        self.edits.prefetch_supervoxels([sv])
+        return None
+
+    def _translate_slice(self, pane: Pane, dx: float, dy: float) -> None:
+        u, v, _ = AXES[pane.axis]
+        s = float(self.state["crossSectionScale"]) * self.canonical_nm
+        p = self.pos_nm()
+        p[u] -= dx * s
+        p[v] -= dy * s
+        self.set_pos_nm(p)
+
+    def _rotate_3d(self, dx: float, dy: float) -> None:
+        # Neuroglancer's perspective drag: rotateRelative about the view's
+        # y axis by -dx/4 degrees and its x axis by dy/4 degrees.
+        q = self.state["projectionOrientation"]
+        q = quat_mul(q, quat_axis((0, 1, 0), -dx / 4 * math.pi / 180))
+        q = quat_mul(q, quat_axis((1, 0, 0), dy / 4 * math.pi / 180))
+        self.state["projectionOrientation"] = quat_norm(q)
+        self._touch(["3d"])
+
+    def _translate_3d(self, pane: Pane, dx: float, dy: float) -> None:
+        r = quat_mat(self.state["projectionOrientation"])
+        s = float(self.state["projectionScale"]) * self.canonical_nm / pane.css[1]
+        self.set_pos_nm(self.pos_nm() - (r[:, 0] * dx + r[:, 1] * dy) * s)
+
+    def _wheel(self, pane: Pane, x: float, y: float, dy: float, ctrl: bool, shift: bool, alt: bool) -> None:
+        if dy == 0:
+            return
+        sign = 1 if dy > 0 else -1
+        if pane.axis is None:
+            # Perspective view: the wheel zooms.
+            self.state["projectionScale"] = float(np.clip(
+                self.state["projectionScale"] * math.exp(sign * 0.1), 10.0, 1e7))
+            self._touch(["3d"])
+            return
+        if ctrl and not shift:
+            # Zoom about the cursor: the point under it stays put.
+            before = self.slice_world_nm(pane, x, y)
+            self.state["crossSectionScale"] = float(np.clip(
+                self.state["crossSectionScale"] * math.exp(sign * 0.1), 0.05, 512.0))
+            after = self.slice_world_nm(pane, x, y)
+            self.set_pos_nm(self.pos_nm() + before - after)
+            return
+        k = 1000 if (ctrl and shift and alt) else 100 if (ctrl and shift) else 10 if shift else 1
+        self._step_axis(AXES[pane.axis][2], sign * k)
+
+    def _step_axis(self, axis: int, n: float) -> None:
+        pos = list(self.state["position"])
+        pos[axis] = float(pos[axis]) + n
+        self.state["position"] = pos
+        self._touch()
+
+    def _move_to(self, pane: Pane, x: float, y: float) -> None:
+        if pane.axis is not None:
+            self.set_pos_nm(self.slice_world_nm(pane, x, y))
+            return
+        hit = self._world_under_3d(pane, x, y, include_plane=True)
+        if hit is not None:
+            self.set_pos_nm(hit)
+
+    # ------------------------------------------------------------------ picking
+
+    def _seg_level(self, pane: Pane) -> int:
+        return self._level("segmentation", pane)
+
+    def _sv_at(self, pane: Pane, x: float, y: float) -> int | None:
+        """Supervoxel under a slice-pane point, read from the loaded tiles (the
+        one drawn there; Neuroglancer picks from what it rendered)."""
+        world = self.slice_world_nm(pane, x, y)
+        u, v, w = AXES[pane.axis]
+        scales = self.scales["segmentation"]
+        start = self._seg_level(pane)
+        for level in range(start, len(scales)):
+            res = scales[level].resolution
+            shp = tile_shape(res, u, v)
+            iu, iv, iw = (int(math.floor(world[a] / res[a])) for a in (u, v, w))
+            key = ("segmentation", level, pane.axis, iw, iu // shp[0], iv // shp[1], shp)
+            data = self.tiles.get(key)
+            if data is None:
+                continue
+            pal, idx = data
+            return int(pal[idx[iv % shp[1], iu % shp[0]]]) or None
+        return None
+
+    def _pick_slice(self, pane: Pane, x: float, y: float) -> Pick | None:
+        sv = self._sv_at(pane, x, y)
+        if not sv:
+            return None
+        root = int(self.edits.resolve([sv])[0])
+        if not root:
+            return None
+        return Pick(sv, root, tuple(float(c) for c in self.slice_world_nm(pane, x, y)))
+
+    def _pick_em(self):
+        if self._pick_em is None:
+            from ...simulator.em import EMTiles
+
+            self._pick_em = EMTiles(self.source)
+        return self._pick_em
+
+    def _pick_3d(self, pane: Pane, x: float, y: float) -> Pick | None:
+        rid = self._segment_under_3d(pane, x, y)
+        if rid is None:
+            return None
+        hit = self._world_under_3d(pane, x, y, include_plane=False)
+        if hit is None:
+            return None
+        ids, centres = self._pick_em().segment_patch(hit, (24, 24, 4))
+        if ids is None or not ids.any():
+            return None
+        uniq, inv = np.unique(ids, return_inverse=True)
+        segs = self.edits.resolve(uniq)[inv.reshape(-1)]
+        mine = np.nonzero(segs == np.uint64(int(rid)))[0]
+        if not mine.size:
+            return None
+        k = mine[np.argmin(np.linalg.norm(centres[mine] - hit, axis=1))]
+        return Pick(int(ids[k]), int(rid), tuple(float(c) for c in hit))
+
+    def pick(self, pane: Pane, x: float, y: float) -> Pick | None:
+        return self._pick_slice(pane, x, y) if pane.axis is not None else self._pick_3d(pane, x, y)
+
+    def _camera(self, pane: Pane):
+        from ...simulator.camera import projection_camera
+
+        w, h = pane.px
+        return projection_camera(self.pos_nm(), self.state["projectionOrientation"],
+                                 float(self.state["projectionScale"]) * self.canonical_nm, w, h)
+
+    def _depth(self, pane: Pane, ids, include_plane: bool):
+        w, h = pane.px
+        self.gl.resize(w, h)
+        ext = self._plane_extent() if include_plane and self.state["settings"]["showSlices"] else None
+        return self.gl.pick_depth(ids, self.pos_nm(), self.state["projectionOrientation"],
+                                  float(self.state["projectionScale"]) * self.canonical_nm,
+                                  plane_extent_nm=ext)
+
+    def _window(self, depth, ix, iy, r=3):
+        h, w = depth.shape
+        y0, y1 = max(0, iy - r), min(h, iy + r + 1)
+        x0, x1 = max(0, ix - r), min(w, ix + r + 1)
+        win = depth[y0:y1, x0:x1]
+        if win.size == 0 or not (win < 0.9999).any():
+            return None
+        yy, xx = np.unravel_index(np.argmin(win), win.shape)
+        return float(win[yy, xx]), x0 + xx, y0 + yy
+
+    def _world_under_3d(self, pane: Pane, x: float, y: float, include_plane: bool):
+        ids = self._draw_ids()[0]
+        depth, view, proj = self._depth(pane, ids, include_plane)
+        ix, iy = int(x * pane.scale), int(y * pane.scale)
+        got = self._window(depth, ix, iy)
+        if got is None:
+            return None
+        d, px, py = got
+        w, h = pane.px
+        ndc = np.array([2 * (px + 0.5) / w - 1, 1 - 2 * (py + 0.5) / h, 2 * d - 1, 1.0])
+        p = np.linalg.inv(proj @ view) @ ndc
+        return p[:3] / p[3]
+
+    def _segment_under_3d(self, pane: Pane, x: float, y: float) -> int | None:
+        """The front-most visible segment's mesh under a 3D-pane point."""
+        ix, iy = int(x * pane.scale), int(y * pane.scale)
+        best, best_d = None, 0.9999
+        for seg in visible(self.state["segments"]):
+            ids = self._mesh_ids(seg)
+            depth, _, _ = self._depth(pane, ids, False)
+            got = self._window(depth, ix, iy)
+            if got is not None and got[0] < best_d:
+                best, best_d = int(seg), got[0]
+        return best
+
+    # ------------------------------------------------------------------ actions
+
+    def _click(self, pane: Pane, x: float, y: float, ctrl: bool, shift: bool, alt: bool) -> None:
+        s = self.session
+        if ctrl and shift:
+            pick = self.pick(pane, x, y)
+            if pick is not None:
+                self._refresh_mesh(pick.root)
+            return
+        if ctrl:
+            if self._tool is None:
+                self._set_status("Ctrl+click places a point for the armed tool "
+                                 "(multicut: Set split point; Find Path: Select source and target).")
+                return
+            pick = self.pick(pane, x, y)
+            if self._tool == "multicut":
+                self._set_status(s.add_split_point(pick, self.state))
+            elif self._tool == "path":
+                self._set_status(s.add_path_point(pick, self.state))
+            elif self._tool == "annotation":
+                p = pick.position_nm if pick is not None else (
+                    tuple(self.slice_world_nm(pane, x, y)) if pane.axis else None)
+                if p is not None:
+                    self.state["annotations"].append(
+                        {"point": [float(c) for c in np.asarray(p) / self.voxel_nm],
+                         "segments": [str(pick.root)] if pick is not None else []})
+                    self._set_status("Point annotation added.")
+            self._touch()
+            return
+        if s.mode is not None:
+            if self._busy:
+                self._set_status(f"{self._busy} in progress...")
+                return
+            pick = self.pick(pane, x, y)
+            if pick is not None:
+                self._prefetch_mesh(pick.root)
+            if s.source is None or pick is None or not pick.root:
+                _, msg, _ = s.pick(pick, self.state)
+                self._set_status(msg)
+                self._touch()
+                return
+            word = "Merge" if s.mode == "merge" else "Split"
+            self._run_edit(word, lambda st: s.pick(pick, st))
+
+    def _run_edit(self, word: str, fn) -> None:
+        """Run a tool call that may block on the graph (a merge or cut) off the
+        engine thread; its result is applied to the state current at the end."""
+        self._busy = word
+        self._set_status(f"{word} in progress...")
+        snapshot = copy.deepcopy(self.state)
+        t0 = time.monotonic()
+
+        def job():
+            return fn(snapshot)
+        self._edit_fut = (word, t0, self._edit_pool.submit(job))
+
+    def _select_at(self, pane: Pane, x: float, y: float) -> None:
+        if pane.axis is not None:
+            sv = self._sv_at(pane, x, y)
+            if not sv:
+                return
+            root = int(self.edits.resolve([sv])[0])
+        else:
+            root = self._segment_under_3d(pane, x, y)
+        if not root:
+            return
+        segs = [str(s) for s in self.state["segments"]]
+        rid = str(root)
+        if rid in segs:
+            segs[segs.index(rid)] = "!" + rid
+        elif "!" + rid in segs:
+            segs[segs.index("!" + rid)] = rid
+        else:
+            segs.append(rid)
+        self.state["segments"] = segs
+        self._touch()
+
+    def _toggle_tool(self, tool: str | None) -> None:
+        self._tool = None if self._tool == tool else tool
+        self._ui_dirty = True
+
+    def _cancel(self) -> None:
+        s = self.session
+        if s.mode is not None:
+            self._set_status(s.toggle(s.mode))
+        self._tool = None
+        self._ui_dirty = True
+
+    # ------------------------------------------------------------------ keys
+
+    def _key(self, m: dict[str, Any]) -> None:
+        key = str(m.get("key", ""))
+        code = str(m.get("code", ""))
+        ctrl, shift, alt = bool(m.get("ctrl")), bool(m.get("shift")), bool(m.get("alt"))
+        k = key.lower()
+        pane = self.panes.get(self._hover_pane or "") or self.panes[self.layout_panes[0]]
+        slice_pane = pane if pane.axis else self.panes["xy"]
+        if ctrl and k == "z":
+            self._command("redo_view" if shift else "undo_view", {})
+        elif ctrl and k == "s" and not shift:
+            self._command("shatter", {})
+        elif ctrl and shift and k == "x":
+            self._command("clear_segments", {})
+        elif ctrl and k in ("=", "+"):
+            self._zoom(pane, -1)
+        elif ctrl and k in ("-", "_"):
+            self._zoom(pane, 1)
+        elif ctrl:
+            return
+        elif k == "m":
+            self._command("merge_mode", {})
+        elif k == "c":
+            self._command("cut_mode", {})
+        elif k == "g":
+            self._command("switch_group", {})
+        elif k == "escape":
+            self._cancel()
+        elif code == "Space":
+            self._command("cycle_layout", {"reverse": shift})
+        elif code in ("ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"):
+            if shift:
+                axis = (0, 1, 0) if code in ("ArrowLeft", "ArrowRight") else (1, 0, 0)
+                sign = -1 if code in ("ArrowLeft", "ArrowUp") else 1
+                self._rotate_about(axis, sign * math.pi / 180 * 5)
+            else:
+                u, v, _ = AXES[slice_pane.axis]
+                self._step_axis(u if code in ("ArrowLeft", "ArrowRight") else v,
+                                -1 if code in ("ArrowLeft", "ArrowUp") else 1)
+        elif code in ("Comma", "Period"):
+            n = 1000 if (shift and alt and ctrl) else 10 if shift else 1
+            self._step_axis(AXES[slice_pane.axis][2], -n if code == "Comma" else n)
+        elif k == "z":
+            self.state["projectionOrientation"] = snap_quat(self.state["projectionOrientation"])
+            self._touch(["3d"])
+        elif k in ("r", "e"):
+            self._rotate_about((0, 0, 1), (1 if k == "r" else -1) * math.pi / 180 * 5)
+        elif k == "s":
+            self._command("toggle", {"key": "showSlices"})
+        elif k == "a":
+            self._command("toggle", {"key": "showAxisLines"})
+        elif k == "b":
+            self._command("toggle", {"key": "showScaleBar"})
+        elif k == "l":
+            self._command("recolor", {})
+        elif k == "i":
+            self._command("seg_opacity", {"delta": -0.1})
+        elif k == "u":
+            self._command("seg_opacity", {"delta": 0.1})
+        elif k == "x":
+            self._set_status("")
+        elif k == "o":
+            self._set_status("Orthographic projection is not supported yet.")
+        elif key.isdigit() and key != "0":
+            names = ["image", "segmentation"]
+            i = int(key) - 1
+            if i < len(names):
+                self._command("layer_visible", {"layer": names[i]})
+
+    def _zoom(self, pane: Pane, sign: int) -> None:
+        if pane.axis is None:
+            self.state["projectionScale"] = float(self.state["projectionScale"] * math.exp(sign * 0.3))
+        else:
+            self.state["crossSectionScale"] = float(np.clip(
+                self.state["crossSectionScale"] * math.exp(sign * 0.3), 0.05, 512.0))
+        self._touch()
+
+    def _rotate_about(self, axis, angle) -> None:
+        q = quat_mul(self.state["projectionOrientation"], quat_axis(axis, angle))
+        self.state["projectionOrientation"] = quat_norm(q)
+        self._touch(["3d"])
+
+    # ------------------------------------------------------------------ commands (buttons)
+
+    def _command(self, name: str, a: dict[str, Any]) -> None:
+        s = self.session
+        st = self.state
+        seg = st["settings"]["segmentation"]
+        if name == "merge_mode":
+            self._set_status(s.toggle("merge"))
+        elif name == "cut_mode":
+            self._set_status(s.toggle("cut"))
+        elif name == "split_point_tool":
+            self._toggle_tool("multicut")
+            self._set_status("Ctrl+click on a selected segment to set a split point."
+                             if self._tool == "multicut" else "")
+        elif name == "switch_group":
+            self._set_status(s.switch_group())
+        elif name == "multicut":
+            if self._busy:
+                self._set_status(f"{self._busy} in progress...")
+                return
+            self._run_edit("Multi-Cut", lambda snap: s.perform(snap))
+        elif name == "abort":
+            self._set_status(s.abort())
+            if self._tool == "multicut":
+                self._tool = None
+        elif name == "split_preview":
+            self._split_preview()
+        elif name == "path_tool":
+            self._toggle_tool("path")
+            self._set_status("Ctrl+click two points of one segment: source, then target."
+                             if self._tool == "path" else "")
+        elif name == "find_path":
+            self._set_status(s.find_path())
+        elif name == "clear_path":
+            self._set_status(s.clear_path())
+        elif name == "annotation_tool":
+            self._toggle_tool("annotation")
+        elif name == "delete_annotation":
+            i = int(a.get("index", -1))
+            if 0 <= i < len(st["annotations"]):
+                st["annotations"].pop(i)
+        elif name == "import_annotations":
+            for p in a.get("points", []):
+                st["annotations"].append({"point": [float(c) for c in p[:3]], "segments": []})
+        elif name == "shatter":
+            seg["shatter"] = not seg.get("shatter", False)
+            self._set_status(f"Shatter {'on' if seg['shatter'] else 'off'}.")
+        elif name == "undo_edit":
+            self._run_edit("Undo", lambda snap: s.undo(snap))
+        elif name == "redo_edit":
+            self._run_edit("Redo", lambda snap: s.redo(snap))
+        elif name == "undo_view":
+            self._undo_view()
+            return
+        elif name == "redo_view":
+            self._redo_view()
+            return
+        elif name == "cycle_layout":
+            cur = st["layout"]
+            i = LAYOUTS.index(cur) if cur in LAYOUTS else 0
+            st["layout"] = LAYOUTS[(i + (-1 if a.get("reverse") else 1)) % len(LAYOUTS)]
+        elif name == "layout":
+            if a.get("layout") in PANES:
+                st["layout"] = a["layout"]
+        elif name == "toggle":
+            key = a.get("key")
+            if key in ("showSlices", "showAxisLines", "showScaleBar"):
+                st["settings"][key] = not st["settings"][key]
+        elif name == "layer_visible":
+            layer = a.get("layer")
+            if layer in ("image", "segmentation"):
+                cfg = st["settings"][layer]
+                cfg["visible"] = not cfg["visible"] if "value" not in a else bool(a["value"])
+        elif name == "delete_layer":
+            layer = a.get("layer")
+            if layer in ("image", "segmentation") and layer not in self.deleted_layers:
+                self.deleted_layers.append(layer)
+                st["settings"][layer]["visible"] = False
+        elif name == "restore_layer":
+            layer = a.get("layer")
+            if layer in self.deleted_layers:
+                self.deleted_layers.remove(layer)
+                st["settings"][layer]["visible"] = True
+        elif name == "set":
+            self._set_setting(a.get("layer"), a.get("key"), a.get("value"))
+        elif name == "seg_opacity":
+            seg["selectedAlpha"] = float(np.clip(seg["selectedAlpha"] + float(a.get("delta", 0)), 0, 1))
+        elif name == "recolor":
+            seg["colorSeed"] = int(np.random.randint(0, 2 ** 31 - 1))
+        elif name == "add_segments":
+            for sid in a.get("ids", []):
+                sid = str(sid).strip().lstrip("!")
+                if sid.isdigit() and sid not in visible(st["segments"]):
+                    st["segments"] = [x for x in st["segments"] if str(x).lstrip("!") != sid] + [sid]
+        elif name == "remove_segment":
+            sid = str(a.get("id"))
+            st["segments"] = [x for x in st["segments"] if str(x).lstrip("!") != sid]
+        elif name == "segment_visible":
+            sid = str(a.get("id"))
+            st["segments"] = [(sid if a.get("value") else "!" + sid) if str(x).lstrip("!") == sid else x
+                              for x in st["segments"]]
+        elif name == "all_visible":
+            st["segments"] = [str(x).lstrip("!") if a.get("value") else "!" + str(x).lstrip("!")
+                              for x in st["segments"]]
+        elif name == "clear_segments":
+            st["segments"] = []
+        elif name == "segment_color":
+            sid, col = str(a.get("id")), a.get("color")
+            if col:
+                seg["segmentColors"][sid] = col
+            else:
+                seg["segmentColors"].pop(sid, None)
+        elif name == "set_position":
+            p = a.get("position")
+            if p and len(p) == 3:
+                st["position"] = [float(c) for c in p]
+        elif name == "set_state":
+            new = a.get("state")
+            if isinstance(new, dict):
+                keep = st["settings"]
+                st.clear()
+                st.update(new)
+                st.setdefault("settings", keep)
+                st.setdefault("annotations", [])
+                st.setdefault("projectionOrientation", list(IDENTITY))
+        elif name == "timestamp":
+            self._set_timestamp(a.get("value"))
+        elif name == "refresh_meshes":
+            for sid in visible(st["segments"]):
+                self._refresh_mesh(int(sid))
+        elif name == "dismiss_status":
+            self._set_status("")
+        else:
+            raise ValueError(f"unknown command {name!r}")
+        self._touch()
+
+    def _set_setting(self, layer, key, value) -> None:
+        if layer == "image":
+            cfg = self.state["settings"]["image"]
+            if key == "opacity":
+                cfg[key] = float(np.clip(float(value), 0, 1))
+        elif layer == "segmentation":
+            cfg = self.state["settings"]["segmentation"]
+            if key in ("selectedAlpha", "notSelectedAlpha", "saturation", "objectAlpha", "multicutOpacity"):
+                cfg[key] = float(np.clip(float(value), 0, 1))
+            elif key in ("meshes", "hideSegmentZero", "hoverHighlight"):
+                cfg[key] = bool(value)
+
+    def _set_timestamp(self, value) -> None:
+        ts = None if value in (None, "", 0) else float(value)
+        self.edits.set_timestamp(ts)
+        self._tile_roots.clear()
+        self.session = ProofreadingSession(self.edits)
+        if ts is None:
+            self._set_status("Viewing the latest segmentation.")
+        else:
+            self._set_status(time.strftime("Viewing the segmentation as of %Y-%m-%d %H:%M:%S",
+                                           time.localtime(ts)))
+        self.state["timestamp"] = ts
+
+    def _split_preview(self) -> None:
+        red, blue = self.session.multicut.groups
+        if not red or not blue:
+            self._set_status("Split preview needs at least one red and one blue point.")
+            return
+        preview = getattr(self.edits, "split_preview", None)
+        if preview is None:
+            graph = getattr(self.edits, "graph", None)
+            preview = getattr(graph, "split_preview", None)
+        if preview is None:
+            self._set_status("Split preview is not available for this dataset.")
+            return
+
+        def job(_snap):
+            try:
+                res = preview([p.point for p in red], [p.point for p in blue])
+            except Exception as e:  # noqa: BLE001
+                return None, f"Split preview failed: {e}", None
+            illegal = isinstance(res, dict) and res.get("illegal_split")
+            return None, ("Split preview: illegal split." if illegal else "Split preview ready."), None
+        self._run_edit("Split preview", job)
+
+    # ------------------------------------------------------------------ viewer-state history
+
+    def _snapshot(self) -> dict[str, Any]:
+        return copy.deepcopy({k: v for k, v in self.state.items() if k != "timestamp"})
+
+    def _commit_history(self, now: float) -> None:
+        """Neuroglancer groups rapid changes into one undo step: commit a
+        snapshot once the state has been still for a moment."""
+        if now - self._changed_at < 0.4:
+            return
+        snap = self._snapshot()
+        if snap != self._committed:
+            self._history.append(self._committed)
+            self._history = self._history[-200:]
+            self._future.clear()
+            self._committed = snap
+            self._record("state", state=snap)
+
+    def _restore(self, snap) -> None:
+        ts = self.state.get("timestamp")
+        self.state = copy.deepcopy(snap)
+        if ts is not None:
+            self.state["timestamp"] = ts
+        self._committed = copy.deepcopy(snap)
+        self._touch()
+        self._changed_at = 0.0
+
+    def _undo_view(self) -> None:
+        self._commit_history(float("inf"))
+        if not self._history:
+            return
+        self._future.append(self._committed)
+        self._restore(self._history.pop())
+
+    def _redo_view(self) -> None:
+        if not self._future:
+            return
+        self._history.append(self._committed)
+        self._restore(self._future.pop())
+
+    # ------------------------------------------------------------------ polling
+
+    def _poll(self) -> None:
+        landed = self.tiles.poll()
+        if landed:
+            names = {k[2] for k in landed}
+            panes = [p for p in self.layout_panes if p in names]
+            if "xy" in names and self.state["settings"]["showSlices"]:
+                panes.append("3d")
+            self._touch(panes)
+        mapped = False
+        for key in [k for k, f in self._roots_pending.items() if f.done()]:
+            fut = self._roots_pending.pop(key)
+            try:
+                fut.result()
+            except Exception as e:  # noqa: BLE001 - retried when next drawn
+                logger.warning("supervoxel mapping failed: %s", e)
+                self.tiles.failures += 1
+                self.tiles.last_error = f"supervoxel mapping: {e}"
+            mapped = True
+        if mapped:
+            self._touch([p for p in self.layout_panes])
+        if self._edit_fut is not None and self._edit_fut[2].done():
+            word, t0, fut = self._edit_fut
+            self._edit_fut = None
+            self._busy = None
+            try:
+                _, msg, result = fut.result()
+            except Exception as e:  # noqa: BLE001
+                msg, result = f"{word} failed: {type(e).__name__}: {e}", None
+            if result is not None:
+                self.state = apply_edit(self.state, result)
+                self._record("edit", verb=word, result=asdict(result), seconds=time.monotonic() - t0)
+                for r in result.added:
+                    self._prefetch_mesh(int(r))
+            self._set_status(msg)
+            self._touch()
+        if self._poll_meshes():
+            self._touch(["3d"])
+
+    # ------------------------------------------------------------------ meshes
+
+    def _mesh_ids(self, segment) -> list[str]:
+        """Meshes drawing a segment: a sandboxed merge of whole roots is drawn
+        from its parts' own meshes, anything else is its own mesh."""
+        sid = int(segment)
+        if self.edits.is_local(sid):
+            parts = self.edits.mesh_parts(sid)
+            if parts["roots"] and not parts["l2"]:
+                return [str(r) for r in parts["roots"]]
+        return [str(sid)]
+
+    def _draw_ids(self):
+        ids, colors = [], []
+        if not (self.state["settings"]["segmentation"]["visible"]
+                and self.state["settings"]["segmentation"]["meshes"]):
+            return ids, colors
+        for seg in visible(self.state["segments"]):
+            col = self._color_of(int(seg))
+            for mid in self._mesh_ids(seg):
+                ids.append(mid)
+                colors.append(col)
+        return ids, colors
+
+    def _prefetch_mesh(self, root) -> None:
+        for mid in self._mesh_ids(root):
+            self._submit_mesh(mid)
+
+    def _submit_mesh(self, mid: str) -> None:
+        from ...simulator.em import worker_mesh, worker_mesh_parts
+
+        if mid in self._mesh_futs or (self.gl.has_mesh(mid) and mid not in self._mesh_coarse):
+            return
+        if time.monotonic() - self._mesh_failed.get(mid, -1e9) < 30:
+            return
+        sid = int(mid)
+        if self.edits.is_local(sid):
+            parts = self.edits.mesh_parts(sid)
+            if not parts["roots"] and not parts["l2"]:
+                return
+            fut = self._mesh_pool.submit(worker_mesh_parts, self.source, parts["roots"], parts["l2"], 0)
+            self._mesh_futs[mid] = (0, fut)
+            return
+        lod = 0 if mid in self._mesh_coarse else 1
+        self._mesh_futs[mid] = (lod, self._mesh_pool.submit(worker_mesh, self.source, mid, lod))
+
+    def _refresh_mesh(self, root) -> None:
+        for mid in self._mesh_ids(root):
+            fut = self._mesh_futs.pop(mid, None)
+            if fut is not None:
+                fut[1].cancel()
+            self._mesh_failed.pop(mid, None)
+            self._mesh_coarse.add(mid)       # forces a full-resolution refetch
+            self._submit_mesh(mid)
+        self._set_status(f"Refreshing mesh of {root}.")
+
+    def _poll_meshes(self) -> bool:
+        changed = False
+        for mid in self._draw_ids()[0]:
+            self._submit_mesh(mid)
+        for mid, (lod, fut) in list(self._mesh_futs.items()):
+            if not fut.done():
+                continue
+            del self._mesh_futs[mid]
+            try:
+                out = fut.result()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("mesh %s failed: %s", mid, e)
+                self._mesh_failed[mid] = time.monotonic()
+                continue
+            v, vn, f = out[:3]
+            full = lod == 0 or (len(out) > 3 and bool(out[3]))
+            self.gl.load_mesh(mid, v, f, normals=vn, replace=True)
+            if full:
+                self._mesh_coarse.discard(mid)
+            else:
+                self._mesh_coarse.add(mid)
+            changed = True
+        return changed
+
+    # ------------------------------------------------------------------ colours
+
+    def _color_of(self, root: int) -> tuple[float, float, float]:
+        seg = self.state["settings"]["segmentation"]
+        hexcol = seg["segmentColors"].get(str(root))
+        if hexcol:
+            h = hexcol.lstrip("#")
+            return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+        rgb = segment_colors([root], seg["colorSeed"])[0]
+        k = seg["saturation"]
+        return tuple(float(1 - k * (1 - c)) for c in rgb)
+
+    def segment_hex(self, root: int) -> str:
+        return "#" + "".join(f"{int(round(c * 255)):02x}" for c in self._color_of(root))
+
+    # ------------------------------------------------------------------ slices
+
+    def _level(self, layer: str, pane: Pane) -> int:
+        """The coarsest scale with at least one voxel per rendered pixel
+        along the pane's horizontal axis (Neuroglancer's choice at its default
+        render scale)."""
+        u = AXES[pane.axis][0]
+        px = self.px_nm(pane)
+        best = 0
+        for i, sc in enumerate(self.scales[layer]):
+            if sc.resolution[u] <= px * 1.0001:
+                best = i
+        return best
+
+    def _plan(self, layer: str, level: int, pane: Pane, pos_nm, W: int, H: int):
+        """Tiles covering the pane at one scale: [(key, rows, cols, lv, lu)]
+        with empty (out-of-volume) tiles left out."""
+        sc = self.scales[layer][level]
+        res = sc.resolution
+        u, v, w = AXES[pane.axis]
+        shp = tile_shape(res, u, v)
+        px = self.px_nm(pane)
+        iw = int(math.floor(pos_nm[w] / res[w]))
+        if not (sc.lo[w] <= iw < sc.hi[w]):
+            return [], shp
+        cols = np.floor((pos_nm[u] + (np.arange(W) + 0.5 - W / 2) * px) / res[u]).astype(np.int64)
+        rows = np.floor((pos_nm[v] + (np.arange(H) + 0.5 - H / 2) * px) / res[v]).astype(np.int64)
+        tus, tvs = cols // shp[0], rows // shp[1]
+        out = []
+        ucut = np.flatnonzero(np.diff(tus)) + 1
+        vcut = np.flatnonzero(np.diff(tvs)) + 1
+        cu = np.split(np.arange(W), ucut)
+        cv = np.split(np.arange(H), vcut)
+        mip = level + self._mip_offset[layer]
+        for rr in cv:
+            tv = int(tvs[rr[0]])
+            if (tv + 1) * shp[1] <= sc.lo[v] or tv * shp[1] >= sc.hi[v]:
+                continue
+            for cc in cu:
+                tu = int(tus[cc[0]])
+                if (tu + 1) * shp[0] <= sc.lo[u] or tu * shp[0] >= sc.hi[u]:
+                    continue
+                key = (layer, mip, pane.axis, iw, tu, tv, shp)
+                out.append((key, slice(rr[0], rr[-1] + 1), slice(cc[0], cc[-1] + 1),
+                            rows[rr] - tv * shp[1], cols[cc] - tu * shp[0]))
+        return out, shp
+
+    def _tile_lut(self, key, pal: np.ndarray):
+        """(rgb float32 (n,3), alpha float32 (n,)) for a segmentation tile's
+        palette under the current selection, edits and tools; None while its
+        supervoxels are still being mapped."""
+        version = getattr(self.edits, "version", 0)
+        entry = self._tile_roots.get(key)
+        if entry is None or entry[0] != version:
+            if key in self._roots_pending:
+                return None
+            if not self.edits.resolvable(pal):
+                # Never wait on the graph server in a frame: draw the tile
+                # untinted until its mapping lands (_poll re-renders then).
+                self._roots_pending[key] = self.edits.resolve_async(pal)
+                return None
+            if len(self._tile_roots) > 20000:
+                self._tile_roots.clear()
+            entry = self._tile_roots[key] = (version, self.edits.resolve(pal))
+        roots = entry[1]
+        cfg = self.state["settings"]["segmentation"]
+        vis = visible(self.state["segments"])
+        vis_arr = np.asarray([int(s) for s in vis], dtype=np.uint64)
+        mc = self.session.multicut
+        sel = cfg["selectedAlpha"]
+        if vis_arr.size:
+            on = np.isin(roots, vis_arr)
+            alpha = np.where(on, sel, cfg["notSelectedAlpha"]).astype(np.float32)
+        else:
+            on = np.ones(roots.shape, bool)       # empty selection shows every segment
+            alpha = np.full(roots.shape, sel, np.float32)
+        if cfg.get("shatter"):
+            ids = np.where(on, pal, roots)
+        else:
+            ids = roots
+        rgb = segment_colors(ids, cfg["colorSeed"]).astype(np.float32)
+        k = cfg["saturation"]
+        rgb = 1 - k * (1 - rgb)
+        for sid, hexcol in cfg["segmentColors"].items():
+            h = hexcol.lstrip("#")
+            m = roots == np.uint64(int(sid))
+            if m.any():
+                rgb[m] = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+        if mc.root is not None:
+            # Multicut view: surrounding segments fade; the chosen supervoxels
+            # show red / blue.
+            other = roots != np.uint64(mc.root)
+            alpha[other] *= cfg["multicutOpacity"]
+            for group, col in ((mc.groups[0], (1, 0, 0)), (mc.groups[1], (0, 0, 1))):
+                if group:
+                    m = np.isin(pal, np.asarray([p.sv for p in group], dtype=np.uint64))
+                    rgb[m] = col
+                    alpha[m] = max(sel, 0.8)
+        if self.hover is not None and self.hover[1] and cfg["hoverHighlight"]:
+            m = roots == np.uint64(self.hover[1])
+            if m.any():
+                rgb[m] = 0.5 + 0.5 * rgb[m]
+                alpha[m] = np.maximum(alpha[m], min(1.0, sel + 0.25))
+        if cfg["hideSegmentZero"]:
+            alpha[roots == 0] = 0
+        return rgb, alpha
+
+    def _compose_slice(self, pane: Pane) -> np.ndarray:
+        """The pane's image (H, W, 3) uint8, from whatever tiles are loaded,
+        coarser scales standing in for missing finer ones."""
+        W, H = pane.px
+        pos = self.pos_nm()
+        cfg = self.state["settings"]
+        out = np.zeros((H, W, 3), dtype=np.float32)
+        wants = []
+        prefetch = []
+        if cfg["image"]["visible"]:
+            gray = np.zeros((H, W), dtype=np.float32)
+            self._draw_layer("image", pane, pos, W, H, wants, prefetch,
+                             lambda rr, cc, data, lv, lu: gray.__setitem__(
+                                 (rr, cc), data[np.ix_(lv, lu)]))
+            out += (gray * cfg["image"]["opacity"])[..., None]
+        if cfg["segmentation"]["visible"]:
+            def put(rr, cc, data, lv, lu, key=None):
+                pal, idx = data
+                lut = self._tile_lut(key, pal)
+                if lut is None:
+                    return
+                rgb, alpha = lut
+                ii = idx[np.ix_(lv, lu)]
+                a = alpha[ii][..., None]
+                if not a.any():
+                    return
+                region = out[rr, cc]
+                out[rr, cc] = region * (1 - a) + rgb[ii] * 255.0 * a
+            self._draw_layer("segmentation", pane, pos, W, H, wants, prefetch, put, pass_key=True)
+        self.tiles.want(wants + prefetch)
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    def _draw_layer(self, layer, pane, pos, W, H, wants, prefetch, put, pass_key=False) -> None:
+        nlev = len(self.scales[layer])
+        level = self._level(layer, pane)
+        plan, _ = self._plan(layer, level, pane, pos, W, H)
+        missing = [p for p in plan if not self.tiles.has(p[0])]
+        levels = [(level, plan)]
+        if missing:
+            # Coarser scales fill in under the missing tiles, as Neuroglancer
+            # shows a blurry section before the sharp one.
+            for lv in range(level + 1, min(nlev, level + 4)):
+                cplan, _ = self._plan(layer, lv, pane, pos, W, H)
+                levels.insert(0, (lv, cplan))
+            coarse = levels[0][1]
+            wants.extend(k for k, *_ in coarse if not self.tiles.has(k))
+        centre = (H / 2, W / 2)
+
+        def dist(p):
+            rr, cc = p[1], p[2]
+            return abs((rr.start + rr.stop) / 2 - centre[0]) + abs((cc.start + cc.stop) / 2 - centre[1])
+        wants.extend(p[0] for p in sorted(missing, key=dist))
+        for _, pl in levels:
+            for key, rr, cc, lv, lu in pl:
+                data = self.tiles.get(key)
+                if data is None:
+                    continue
+                if pass_key:
+                    put(rr, cc, data, lv, lu, key=key)
+                else:
+                    put(rr, cc, data, lv, lu)
+        if not missing:
+            # Neighbouring sections next: the likeliest next view.
+            w = AXES[pane.axis][2]
+            for dz in (1, -1, 2, -2):
+                p2 = pos.copy()
+                p2[w] += dz * self.voxel_nm[w]
+                nplan, _ = self._plan(layer, level, pane, p2, W, H)
+                prefetch.extend(k for k, *_ in nplan if not self.tiles.has(k))
+
+    def _overlay_slice(self, pane: Pane, img: np.ndarray) -> np.ndarray:
+        from PIL import Image, ImageDraw
+
+        H, W = img.shape[:2]
+        im = Image.fromarray(img)
+        dr = ImageDraw.Draw(im)
+        u, v, w = AXES[pane.axis]
+        if self.state["settings"]["showAxisLines"]:
+            cx, cy = W / 2, H / 2
+            n = 0.375 * min(W, H)
+            dr.line([(cx, cy), (cx + n, cy)], fill=AXIS_RGB[u], width=1)
+            dr.line([(cx, cy), (cx, cy + n)], fill=AXIS_RGB[v], width=1)
+        pos = self.pos_nm()
+        px = self.px_nm(pane)
+        half = self.voxel_nm[w] / 2
+
+        def to_px(p):
+            p = np.asarray(p, dtype=np.float64)
+            if abs(p[w] - pos[w]) > half:
+                return None
+            return (W / 2 + (p[u] - pos[u]) / px, H / 2 + (p[v] - pos[v]) / px)
+
+        def dot(p, col, r=5, outline=None):
+            q = to_px(p)
+            if q is not None:
+                dr.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=col, outline=outline)
+        for a in self.state.get("annotations", []):
+            dot(np.asarray(a["point"]) * self.voxel_nm, (255, 255, 0), 4)
+        s = self.session
+        for group, col in ((s.multicut.groups[0], (255, 40, 40)), (s.multicut.groups[1], (60, 90, 255))):
+            for p in group:
+                dot(p.position_nm, col, 6, outline=(255, 255, 255))
+        if s.source is not None:
+            dot(s.source.position_nm, (255, 200, 0), 6, outline=(0, 0, 0))
+        for p in s.path_points:
+            dot(p.position_nm, (255, 255, 0), 6, outline=(0, 0, 0))
+        if s.path is not None:
+            pts = [to_px(p) for p in s.path]
+            for a, b in zip(pts[:-1], pts[1:]):
+                if a is not None and b is not None:
+                    dr.line([a, b], fill=(255, 255, 0), width=2)
+        return np.asarray(im)
+
+    # ------------------------------------------------------------------ 3D
+
+    def _plane_extent(self):
+        xy = self.panes["xy"]
+        s = float(self.state["crossSectionScale"]) * self.canonical_nm
+        return (xy.css[0] * s, xy.css[1] * s)
+
+    def _render_3d(self, pane: Pane) -> np.ndarray:
+        w, h = pane.px
+        self.gl.resize(w, h)
+        ids, colors = self._draw_ids()
+        cfg = self.state["settings"]
+        em_tile = ext = None
+        if cfg["showSlices"]:
+            xy = self.panes["xy"]
+            if "xy" not in self.layout_panes or xy.slice_rgb is None:
+                if xy.css == (1, 1):
+                    xy.css = (512, 512)
+                xy.slice_rgb = self._compose_slice(xy)
+            em_tile, ext = xy.slice_rgb, self._plane_extent()
+        s = self.session
+        markers = [(p.position_nm, (1, 0.15, 0.15, 1)) for p in s.multicut.groups[0]]
+        markers += [(p.position_nm, (0.25, 0.35, 1, 1)) for p in s.multicut.groups[1]]
+        markers += [(p.position_nm, (1, 1, 0, 1)) for p in s.path_points]
+        markers += [(np.asarray(a["point"]) * self.voxel_nm, (1, 1, 0, 1))
+                    for a in self.state.get("annotations", [])]
+        lines = [(s.path, (1, 1, 0, 1))] if s.path is not None else []
+        return self.gl.render(ids, self.pos_nm(), self.state["projectionOrientation"],
+                              float(self.state["projectionScale"]) * self.canonical_nm, colors,
+                              em_tile=em_tile, em_extent_nm=ext, axis_lines=cfg["showAxisLines"],
+                              markers=markers, polylines=lines)
+
+    # ------------------------------------------------------------------ frames
+
+    def _render_dirty(self) -> None:
+        from PIL import Image
+
+        order = [p for p in self.layout_panes if p != "3d"] + (["3d"] if "3d" in self.layout_panes else [])
+        for name in order:
+            if name not in self._dirty:
+                continue
+            pane = self.panes[name]
+            if pane.inflight >= 2 or pane.css == (1, 1):
+                continue
+            self._dirty.discard(name)
+            if pane.axis is not None:
+                img = self._compose_slice(pane)
+                pane.slice_rgb = img
+                img = self._overlay_slice(pane, img)
+            else:
+                img = self._render_3d(pane)
+            buf = io.BytesIO()
+            Image.fromarray(img).save(buf, format="JPEG", quality=self.jpeg_quality, subsampling=0)
+            pane.seq += 1
+            pane.inflight += 1
+            data = buf.getvalue()
+            self._emit("frame", (name, pane.seq, data))
+            if self.recorder is not None and self.recorder.frames_dir:
+                self.recorder.frame(name, pane.seq, data)
+        # Panes not in the layout carry no work.
+        self._dirty &= set(self.layout_panes)
+
+    # ------------------------------------------------------------------ UI snapshot
+
+    def ui(self) -> dict[str, Any]:
+        st = self.state
+        s = self.session
+        text, when = self.status
+        segs = []
+        for x in st["segments"]:
+            sid = str(x).lstrip("!")
+            try:
+                col = self.segment_hex(int(sid))
+            except ValueError:
+                continue
+            segs.append({"id": sid, "visible": not str(x).startswith("!"), "color": col,
+                         "local": bool(self.edits.is_local(int(sid)))})
+        xy = self.panes["xy"]
+        return {
+            "dataset": self.dataset_key, "datasets": {k: v["title"] for k, v in DATASETS.items()},
+            "title": self.spec["title"], "edits": self.edit_mode,
+            "layers": [{"key": "image", "name": self.spec["image_name"], "type": "image"},
+                       {"key": "segmentation", "name": self.spec["seg_name"], "type": "segmentation"}],
+            "deleted": list(self.deleted_layers),
+            "voxel": [float(v) for v in self.voxel_nm],
+            "position": [float(v) for v in st["position"]],
+            "crossSectionScale": st["crossSectionScale"], "projectionScale": st["projectionScale"],
+            "layout": st["layout"], "panes": list(self.layout_panes),
+            "nm_per_css_px": float(st["crossSectionScale"]) * self.canonical_nm,
+            "cursor": None if self.cursor_nm is None else [float(c) for c in self.cursor_nm / self.voxel_nm],
+            "hover": None if self.hover is None else {
+                "sv": str(self.hover[0]), "root": None if not self.hover[1] else str(self.hover[1]),
+                "selected": bool(self.hover[1]) and str(self.hover[1]) in visible(st["segments"])},
+            "segments": segs,
+            "settings": st["settings"], "annotations": st.get("annotations", []),
+            "status": {"text": text, "time": when},
+            "tool": self._tool, "busy": self._busy,
+            "proofread": s.summary(),
+            "timestamp": st.get("timestamp"),
+            "can_undo": bool(self._history) or self._snapshot() != self._committed,
+            "can_redo": bool(self._future),
+            "slice_px": list(xy.px),
+            "loading": {"tiles": self.tiles.pending(), "meshes": len(self._mesh_futs),
+                        "tile_errors": self.tiles.failures, "last_error": self.tiles.last_error},
+            "state": self._snapshot(),
+        }

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Proofreading viewer</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="topbar">
+  <div class="tb-left">
+    <button id="menu-btn" class="icon" title="Menu">&#9776;</button>
+    <span class="logo">Proofread</span>
+    <span id="voxel" class="mono"></span>
+    <button id="copy-pos" class="icon small" title="Copy position">&#10697;</button>
+    <span class="coords mono">
+      <label>x <input id="pos-0" class="pos" spellcheck="false"></label>
+      <label>y <input id="pos-1" class="pos" spellcheck="false"></label>
+      <label>z <input id="pos-2" class="pos" spellcheck="false"></label>
+    </span>
+    <span id="cursor" class="mono dim"></span>
+  </div>
+  <div class="tb-right">
+    <span id="busy" class="busy hidden"></span>
+    <button id="undo-view" class="icon" title="Undo (Ctrl+Z)">&#8630;</button>
+    <button id="redo-view" class="icon" title="Redo (Ctrl+Shift+Z)">&#8631;</button>
+    <button id="share" class="share" title="Copy the viewer state">Share</button>
+    <select id="dataset" class="chooser" title="Dataset"></select>
+    <span id="edit-mode" class="badge" title="Where edits go"></span>
+    <button id="user-btn" class="icon" title="Account / CAVE token">&#128100;</button>
+    <button id="controls-btn" class="icon" title="Layer controls">&#9881;</button>
+    <button id="more-btn" class="icon" title="More actions">&#8942;</button>
+  </div>
+</div>
+
+<div id="sidebar" class="hidden">
+  <a href="#" data-act="help">Help / keybindings (h)</a>
+  <a href="https://flywire.ai" target="_blank" rel="noopener">FlyWire</a>
+</div>
+
+<div id="more-menu" class="menu hidden">
+  <a href="#" data-act="help">Help</a>
+  <a href="#" data-act="json">Edit JSON state</a>
+  <a href="#" data-act="screenshot">Take screenshot</a>
+  <a href="#" data-act="refresh-meshes">Refresh meshes</a>
+  <a href="#" data-act="undo-edit">Undo last edit</a>
+  <a href="#" data-act="redo-edit">Redo edit</a>
+</div>
+
+<div id="layerbar">
+  <div id="layer-tabs"></div>
+  <button id="add-layer" class="addlayer" title="Add layer">+</button>
+</div>
+
+<div id="main">
+  <div id="panels" class="xy-3d"></div>
+  <div id="sidepanel" class="hidden">
+    <div class="sp-head">LAYER CONTROLS <button id="sp-close" class="icon small">&#10005;</button></div>
+    <div class="sp-layer">Layer: <select id="sp-layer"></select></div>
+    <div class="sp-tabs" id="sp-tabs"></div>
+    <div id="sp-body"></div>
+  </div>
+</div>
+
+<div id="statusbar" class="hidden"><span id="status-text"></span></div>
+<div id="toast" class="hidden"></div>
+<div id="conn" class="hidden">Connecting to the viewer&hellip;</div>
+
+<div id="dialog-backdrop" class="hidden">
+  <div id="dialog">
+    <div class="dlg-head"><span id="dlg-title"></span><button id="dlg-close" class="icon small">&#10005;</button></div>
+    <div id="dlg-body"></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
