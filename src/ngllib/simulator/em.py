@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -528,24 +527,19 @@ class GrapheneMeshFetcher:
         self._pool = None
 
     def _decode_pool(self):
+        """Draco decoding holds the GIL (threads gave no speed-up), hence
+        processes -- in a multiprocessing.Pool, whose workers are DAEMONS:
+        they end with this process. A ProcessPoolExecutor's non-daemon
+        workers made every mesh worker wait on them at exit, even with a
+        shutdown finalizer (meshlat jobs 1110110, 1110131 hung until killed)."""
         if self._pool is None:
-            from multiprocessing import util
-
-            self._pool = ProcessPoolExecutor(
-                self._procs, mp_context=multiprocessing.get_context("spawn"))
-            # Draco decoding holds the GIL (threads gave no speed-up), hence
-            # processes. Shut them down before this process's exit joins its
-            # children -- inside a mesh worker that join otherwise waits on
-            # idle decode processes forever (meshlat job 1110110 hung).
-            util.Finalize(self, self._pool.shutdown,
-                          kwargs={"wait": False, "cancel_futures": True}, exitpriority=10)
+            self._pool = multiprocessing.get_context("spawn").Pool(self._procs)
         return self._pool
 
     def warm(self) -> None:
         """Start the decode processes (and their imports) now, off the
         critical path of the first mesh."""
-        pool = self._decode_pool()
-        list(pool.map(_decode_draco, [[]] * self._procs))
+        self._decode_pool().map(_decode_draco, [[]] * self._procs)
 
     def _requests(self, root: int) -> list[tuple[str, dict]]:
         m, meta = self._cv.mesh, self._cv.meta
@@ -583,8 +577,8 @@ class GrapheneMeshFetcher:
         with ThreadPoolExecutor(4) as dl:
             for blobs in dl.map(download, batches):        # decode each batch as it lands
                 if blobs:
-                    decoding.append(pool.submit(_decode_draco, blobs))
-        parts = [p for fut in decoding for p in fut.result()]
+                    decoding.append(pool.apply_async(_decode_draco, (blobs,)))
+        parts = [p for res in decoding for p in res.get()]
         if not parts:
             raise IndexError(f"no mesh fragments for segment {root}")
         offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
