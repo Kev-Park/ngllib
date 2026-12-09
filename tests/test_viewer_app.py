@@ -325,5 +325,5 @@ def test_integer_blend_matches_float_blend():
     want = np.concatenate(premul)[gidx] + (gray * (1 - a))[..., None]
     got = _blend(gray, gidx, premul, alpha)
     assert got.dtype == np.uint8 and got.shape == gray.shape + (3,)
-    assert np.abs(got.astype(np.float64) - want).max() <= 2.0
+    assert np.abs(got.astype(np.float64) - want).max() < 3.0
     assert np.array_equal(_blend(gray.ravel(), gidx.ravel(), premul, alpha), got.reshape(-1, 3))

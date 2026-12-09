@@ -191,16 +191,20 @@ def _dim(gray: np.ndarray, opacity) -> np.ndarray:
 
 def _blend(gray: np.ndarray, gidx: np.ndarray, premul: list, alphas: list) -> np.ndarray:
     """gray*(1-a) + premultiplied rgb per pixel, from palette entries gidx.
-    One packed uint32 gather (rgb + 255*(1-a)) and integer maths: the float
-    version gathered 16 bytes a pixel and was most of a drag frame."""
-    lut = np.empty((sum(len(a) for a in alphas), 4), np.uint8)
-    lut[:, :3] = np.clip(np.rint(np.concatenate(premul)), 0, 255)
-    lut[:, 3] = np.clip(np.rint(255.0 * (1 - np.concatenate(alphas))), 0, 255)
-    px = lut.view(np.uint32).ravel()[gidx].view(np.uint8).reshape(gidx.shape + (4,))
-    t = gray.astype(np.uint16) * px[..., 3] + 128
-    shade = (t + (t >> 8)) >> 8                 # round(gray * inv / 255)
-    out = px[..., :3] + shade[..., None]
-    return np.minimum(out, 255).astype(np.uint8)
+    One gather of a packed little-endian word (r, g, b, 255*(1-a)), then
+    single-channel integer maths; the float version gathered 16 bytes a pixel
+    and was most of a drag frame. Everything is floored, so per byte
+    rgb + shade <= 255*a + 255*(1-a) and the packed add never carries."""
+    rgb = np.floor(np.concatenate(premul)).clip(0, 255).astype(np.uint32)
+    inv = np.floor(255.0 * (1 - np.concatenate(alphas))).clip(0, 255).astype(np.uint32)
+    lut = rgb[:, 0] | (rgb[:, 1] << 8) | (rgb[:, 2] << 16) | (inv << 24)
+    px = lut[gidx]
+    t = (px >> 24).astype(np.uint16)
+    t *= gray
+    t //= 255                                   # floor(gray * inv / 255)
+    px &= 0xFFFFFF
+    px += t.astype(np.uint32) * 0x010101
+    return px.astype("<u4", copy=False).view(np.uint8).reshape(gidx.shape + (4,))[..., :3].copy()
 
 
 # ---------------------------------------------------------------------------

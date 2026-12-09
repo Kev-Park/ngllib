@@ -651,8 +651,12 @@ def main():
             before = stats("3d")["mean"]
             page.locator("#more-btn").click()
             page.locator('#more-menu a[data-act="background"]').click()
-            ok = wait(lambda: stats("3d")["mean"] > before + 50, 10)
-            check("Toggle background color lightens the 3D view", bool(ok), before=before, after=stats("3d")["mean"])
+            if ui().get("gl"):
+                ok = wait(lambda: stats("3d")["mean"] > before + 50, 10)
+                check("Toggle background color lightens the 3D view", bool(ok), before=before, after=stats("3d")["mean"])
+            else:                           # no 3D view to lighten: the setting still toggles
+                ok = wait(lambda: ui()["settings"]["lightBackground"], 5)
+                check("Toggle background color (no GL) sets the setting", bool(ok))
             page.locator("#more-btn").click()
             page.locator('#more-menu a[data-act="background"]').click()
         except Exception as e:  # noqa: BLE001 - record and continue
