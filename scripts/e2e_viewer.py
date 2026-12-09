@@ -253,20 +253,9 @@ def main():
         check("Ctrl+Shift+Z redoes it", ui()["projectionScale"] == before)
 
         # ---------------------------------------------------------- hover and select
-        settle("xy")
-        b = box("xy")
-        samples = []
-        for gy in np.linspace(0.2, 0.8, 7):
-            for gx in np.linspace(0.2, 0.8, 7):
-                x, y = b["x"] + gx * b["width"], b["y"] + gy * b["height"]
-                page.mouse.move(x, y)
-                h = wait(lambda: (ui().get("hover") or None), 1.0)
-                if h and h.get("root"):
-                    samples.append((x, y, h["sv"], h["root"]))
-        roots = {}
-        for x, y, sv, root in samples:
-            roots.setdefault(root, []).append((x, y, sv))
-        check("hover reads supervoxel -> segment", len(samples) > 10, samples=len(samples), roots=len(roots))
+        roots = sample_roots()
+        n_samples = sum(len(v) for v in roots.values())
+        check("hover reads supervoxel -> segment", n_samples > 10, samples=n_samples, roots=len(roots))
         hov_txt = page.locator(".ltab .hov").inner_text()
         check("layer tab shows the hovered id", len(hov_txt) > 0, text=hov_txt)
 
@@ -550,6 +539,25 @@ def main():
         fps = (seq("xy") - s0) / dur
         check("drag keeps the slice updating (>= 15 frames/s)", fps >= 15, fps=round(fps, 1),
               render_ms=ui().get("render_ms"))
+
+        # The canvas follows a drag at once (drawn shifted until the engine's
+        # frame lands): right after the move, the pixels match the old ones
+        # shifted by the mouse delta better than unshifted.
+        settle("xy")
+        row = """(() => { const c = window.__viewer.panes['xy'].canvas;
+            const d = c.getContext('2d').getImageData(0, Math.floor(c.height / 2), c.width, 1).data;
+            const g = []; for (let i = 0; i < d.length; i += 4) g.push(d[i]); return g; })()"""
+        before = np.asarray(page.evaluate(row), float)
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        for i in range(1, 9):
+            page.mouse.move(cx + 5 * i, cy)
+        after = np.asarray(page.evaluate(row), float)
+        page.mouse.up()
+        k = 40
+        shifted = float(np.abs(after[k + 50:-50] - before[50:-50 - k]).mean())
+        still = float(np.abs(after[k + 50:-50] - before[k + 50:-50]).mean())
+        check("canvas follows the drag immediately", shifted < still, shifted=round(shifted, 1), unshifted=round(still, 1))
 
         # ---------------------------------------------------------- robustness
         page.set_viewport_size({"width": 1100, "height": 700})

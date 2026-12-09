@@ -58,23 +58,63 @@ function onFrame(buf) {
   const bytes = new Uint8Array(buf);
   const n = bytes[0];
   const name = new TextDecoder().decode(bytes.subarray(1, 1 + n));
-  const seq = new DataView(buf, 1 + n, 4).getUint32(0);
-  const blob = new Blob([bytes.subarray(5 + n)], { type: "image/jpeg" });
+  const dv = new DataView(buf, 1 + n, 36);
+  const seq = dv.getUint32(0);
+  const view = [dv.getFloat64(4), dv.getFloat64(12), dv.getFloat64(20), dv.getFloat64(28)];
+  const blob = new Blob([bytes.subarray(37 + n)], { type: "image/jpeg" });
   createImageBitmap(blob).then((bmp) => {
     const p = panes[name];
     if (p) {
       if (p.canvas.width !== bmp.width || p.canvas.height !== bmp.height) {
         p.canvas.width = bmp.width; p.canvas.height = bmp.height;
       }
-      p.ctx.drawImage(bmp, 0, 0);
+      if (p.bmp) p.bmp.close();
+      p.bmp = bmp; p.view = view;
+      drawPane(p);
       p.seq = seq;
+    } else {
+      bmp.close();
     }
-    bmp.close();
     send({ t: "ack", pane: name });
   }).catch(() => send({ t: "ack", pane: name }));
 }
 
 // ------------------------------------------------------------------ panes
+
+// Screen right / down axes of each cross-section (as the engine's AXES).
+const PANE_UV = { xy: [0, 1], xz: [0, 2], yz: [2, 1] };
+
+// Drag prediction: a slice drag moves the view by exactly the mouse delta, so
+// the last frame is drawn shifted to where the view will be; frames that lag
+// the drag are shifted by what they lag. FlyWire pans on the GPU at display
+// rate; this keeps panning as smooth when the engine renders slower.
+function drawPane(p) {
+  if (!p.bmp) return;
+  const uv = PANE_UV[p.name];
+  let ox = 0, oy = 0;
+  if (uv && p.pred && p.view) {
+    ox = (p.view[uv[0]] - p.pred[uv[0]]) / p.view[3];
+    oy = (p.view[uv[1]] - p.pred[uv[1]]) / p.view[3];
+    if (!p.drag && ((Math.abs(ox) < 0.5 && Math.abs(oy) < 0.5) || performance.now() > p.predUntil)) {
+      p.pred = null; ox = 0; oy = 0;
+    }
+  }
+  if (ox || oy) {
+    p.ctx.fillStyle = "#000";
+    p.ctx.fillRect(0, 0, p.canvas.width, p.canvas.height);
+  }
+  p.ctx.drawImage(p.bmp, Math.round(ox), Math.round(oy));
+}
+
+function predictDrag(p, x, y) {
+  const d = p.drag, uv = PANE_UV[p.name];
+  if (!d.moved && Math.hypot(x - d.x0, y - d.y0) < 4) return;   // the engine's click slop
+  d.moved = true;
+  p.pred = d.pos0.slice();
+  p.pred[uv[0]] -= (x - d.x0) * d.s;
+  p.pred[uv[1]] -= (y - d.y0) * d.s;
+  drawPane(p);
+}
 
 function paneLabel(name) { return name === "3d" ? "3d" : name; }
 
@@ -103,7 +143,7 @@ function buildPanes(layout, names) {
       if (shown.length > 2) div.append(el("span", { class: "label" }, name));
     }
     host.append(div);
-    panes[name] = { div, canvas, ctx: canvas.getContext("2d"), scalebar, seq: 0 };
+    panes[name] = { name, div, canvas, ctx: canvas.getContext("2d"), scalebar, seq: 0 };
     attachInput(name, canvas);
   }
   paneOrder = shown;
@@ -135,16 +175,30 @@ function attachInput(name, canvas) {
     canvas.setPointerCapture(e.pointerId);
     canvas.focus({ preventScroll: true });
     send({ t: "down", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
+    const p = panes[name];
+    if (p && PANE_UV[name] && e.button === 0 && !e.shiftKey && p.view) {
+      const q = pos(e);
+      p.drag = { x0: q.x, y0: q.y, pos0: (p.pred || p.view).slice(0, 3), s: p.view[3], moved: false };
+    }
     e.preventDefault();
   });
   canvas.addEventListener("pointerup", (e) => {
     flushMove();
+    const p = panes[name];
+    if (p && p.drag) {
+      const q = pos(e);
+      predictDrag(p, q.x, q.y);
+      p.drag = null;
+      p.predUntil = performance.now() + 1000;    // until a frame catches up
+    }
     send({ t: "up", pane: name, button: e.button, buttons: e.buttons, ...pos(e), ...mods(e) });
   });
   canvas.addEventListener("pointermove", (e) => {
     hoverPane = name;
     const first = pendingMove === null;
     pendingMove = { t: "move", pane: name, buttons: e.buttons, ...pos(e), ...mods(e) };
+    const p = panes[name];
+    if (p && p.drag && (e.buttons & 1)) { const q = pos(e); predictDrag(p, q.x, q.y); }
     if (first) requestAnimationFrame(flushMove);
   });
   canvas.addEventListener("pointerleave", () => { flushMove(); send({ t: "leave", pane: name }); });
@@ -308,7 +362,10 @@ let spDrag = false;
 document.addEventListener("pointerup", () => { spDrag = false; });
 function sidePanelBusy() {
   const a = document.activeElement;
-  return spDrag || (a && $("sp-body").contains(a) && (a.tagName === "INPUT" && a.type === "text" || a.tagName === "TEXTAREA"));
+  // Defer rebuilds while a slider is dragged or text is being typed (an empty
+  // focused box, e.g. right after adding an ID, does not block them).
+  return spDrag || (a && $("sp-body").contains(a) && a.value !== ""
+    && (a.tagName === "INPUT" && a.type === "text" || a.tagName === "TEXTAREA"));
 }
 
 function slider(label, layer, key, value) {
@@ -331,6 +388,14 @@ function copy(text, what) {
 
 function renderSidePanel(force) {
   if (!ui) return;
+  const focused = document.activeElement;
+  const refocus = focused && $("sp-body").contains(focused) && focused.placeholder;
+  try { buildSidePanel(); } finally {
+    if (refocus) { const n = $("sp-body").querySelector(`[placeholder="${refocus}"]`); if (n) n.focus(); }
+  }
+}
+
+function buildSidePanel() {
   const layerSel = $("sp-layer");
   const cur = layerSel.value;
   layerSel.innerHTML = "";

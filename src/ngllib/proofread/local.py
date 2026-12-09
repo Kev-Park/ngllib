@@ -438,8 +438,7 @@ class LocalEdits:
             raise EditError("All split points must be on the same segment")
         sid = roots.pop()
         original = self._segment(sid)
-        seg = self._expand_roots(original)
-        seg = self._refine(seg, src + snk)
+        seg = self._refine_connected(self._expand_roots(original), src, snk)
         cut = self._cut(seg, sources, sinks)
         comps = self._components(seg, cut)
         side = dict(zip(src + snk, self._component_of(seg, comps, src + snk)))
@@ -460,7 +459,7 @@ class LocalEdits:
         roots = {int(r) for r in self.resolve(src + snk)}
         if len(roots) != 1 or 0 in roots:
             raise EditError("All split points must be on the same segment")
-        seg = self._refine(self._expand_roots(self._segment(roots.pop())), src + snk)
+        seg = self._refine_connected(self._expand_roots(self._segment(roots.pop())), src, snk)
         comps = self._components(seg, self._cut(seg, sources, sinks))
         labs = self._component_of(seg, comps, src + snk)
         src_labs, snk_labs = set(labs[:len(src)]), set(labs[len(src):])
@@ -555,12 +554,26 @@ class LocalEdits:
             details[key] = (leaves, edges)
         return leaves, edges
 
-    def _refine(self, seg: _Segment, point_svs: list[int]) -> _Segment:
-        """Supervoxel detail in the chunks the points fall in (plus refine_pad);
+    def _refine_connected(self, seg: _Segment, src: list[int], snk: list[int]) -> _Segment:
+        """`_refine` with the box grown (up to 4 chunks) until the points are
+        connected through its supervoxel graph: points joined only outside it
+        (two cross-sections of one branch) leave the cut nothing to cut."""
+        for extra in (0, 1, 2, 4):
+            out = self._refine(seg, src + snk, self.refine_pad + extra)
+            local = [e for e in out.sv_edges if ("sv", e[0]) in out.nodes and ("sv", e[1]) in out.nodes]
+            if _connected(local, src, snk):
+                return out
+        raise EditError("Sources and sinks are not connected through the local graph. "
+                        "Try points closer together.")
+
+    def _refine(self, seg: _Segment, point_svs: list[int], pad: int | None = None) -> _Segment:
+        """Supervoxel detail in the chunks the points fall in (plus `pad`,
+        default refine_pad);
         level-2 everywhere else. Edges to the one-chunk ring around that box
         are kept at supervoxel level and mapped to their level-2 node later."""
         pc = self.geom.chunk(self._l2_of(point_svs))
-        lo, hi = pc.min(axis=0) - self.refine_pad, pc.max(axis=0) + self.refine_pad
+        pad = self.refine_pad if pad is None else int(pad)
+        lo, hi = pc.min(axis=0) - pad, pc.max(axis=0) + pad
         l2_nodes = np.asarray([i for k, i in seg.nodes if k == "l2"], dtype=np.uint64)
         if not l2_nodes.size:
             return seg
@@ -714,6 +727,17 @@ def _array_path(geom: ChunkGeometry, l2: np.ndarray, edges: np.ndarray, la: int,
         i = int(pred[i])
     mid = geom.chunk_center_nm(nodes[chain[::-1]]) if chain else np.zeros((0, 3))
     return np.vstack([ends[:1], mid.reshape(-1, 3), ends[1:]])
+
+
+def _connected(edges, sources: list[int], sinks: list[int]) -> bool:
+    """Whether some source reaches some sink through `edges`."""
+    verts = sorted({v for e in edges for v in e} | set(sources) | set(sinks))
+    idx = {v: i for i, v in enumerate(verts)}
+    rows = [idx[a] for a, _ in edges]
+    cols = [idx[b] for _, b in edges]
+    g = sparse.coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(verts),) * 2)
+    _, lab = csgraph.connected_components(g, directed=False)
+    return bool({lab[idx[s]] for s in sources} & {lab[idx[t]] for t in sinks})
 
 
 def _min_cut(edges, sources: list[int], sinks: list[int], weights=None) -> set:

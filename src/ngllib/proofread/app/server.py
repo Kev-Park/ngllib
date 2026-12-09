@@ -8,7 +8,8 @@ the viewer.
 Wire format on the socket:
   client -> server  text JSON: input events, commands, acks (see viewer.Viewer._handle)
   server -> client  text JSON {"t": "ui", ...} snapshots, and binary frames:
-                    [1 byte name length][name][4 byte seq, big-endian][JPEG]
+                    [1 byte name length][name][4 byte seq][4 float64: view centre nm
+                    x, y, z and nm per pixel][JPEG], all big-endian
 """
 
 from __future__ import annotations
@@ -140,9 +141,9 @@ class App:
         if ws is None or ws.closed:
             return
         if kind == "frame":
-            name, seq, jpeg = payload
+            name, seq, jpeg, view = payload
             nb = name.encode()
-            ws.send_binary(bytes([len(nb)]) + nb + struct.pack("!I", seq) + jpeg)
+            ws.send_binary(bytes([len(nb)]) + nb + struct.pack("!I4d", seq, *view) + jpeg)
         else:
             ws.send_text(json.dumps({"t": "ui", **payload}, default=str))
 

@@ -82,14 +82,25 @@ class MeshRenderer:
         # require=330: macOS only hands out a core profile when asked for one.
         if forced == "default" or (forced is None and not linux):
             return moderngl.create_context(standalone=True, require=330)
+        assigned = ("CUDA_VISIBLE_DEVICES" in os.environ
+                    or "NGL_EGL_DEVICE" in os.environ)
         try:
             return moderngl.create_context(standalone=True, backend="egl",
                                            **cls._egl_device_kw())
-        except Exception:
-            assigned = ("CUDA_VISIBLE_DEVICES" in os.environ
-                        or "NGL_EGL_DEVICE" in os.environ)
-            if forced == "egl" or assigned:
+        except Exception as first:
+            if assigned:
                 raise
+            # Unassigned: EGL device 0 may be one that cannot initialise (a
+            # headless Mesa machine lists its DRM devices before the llvmpipe
+            # software device), so try the others before the window system.
+            for index in range(1, 16):
+                try:
+                    return moderngl.create_context(standalone=True, backend="egl",
+                                                   device_index=index)
+                except Exception:  # noqa: BLE001 - next device, or past the last
+                    continue
+            if forced == "egl":
+                raise first
             return moderngl.create_context(standalone=True, require=330)
 
     def resize(self, width: int, height: int) -> None:

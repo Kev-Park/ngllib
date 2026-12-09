@@ -342,6 +342,9 @@ class Viewer:
         self._roots_pending: dict = {}    # seg tile key -> mapping future
         self._busy: str | None = None
         self._loading = None
+        self._last_prefetch = 0.0
+        self._prefetch_key = None
+        self._view_pals = {}             # slice pane -> {tile key: palette} drawn last frame
         self._preview = None             # (points key, edits version, sides fn, per-tile cache)
         self.perf: dict[str, float] = {}
         self.deleted_layers: list[str] = []
@@ -390,6 +393,9 @@ class Viewer:
                     self._render_dirty()
                     last_frame = now
                 self._commit_history(now)
+                if now - self._last_prefetch > 0.5:
+                    self._last_prefetch = now
+                    self._prefetch_visible()
                 if self._ui_dirty and now - self._last_ui > 1 / 30:
                     self._emit("ui", self.ui())
                     self._ui_dirty = False
@@ -1218,6 +1224,46 @@ class Viewer:
                 colors.append(col)
         return ids, colors
 
+    def _prefetch_visible(self) -> None:
+        """Warm the edit caches the way the env does: every visible segment's
+        graph (a cut is then local work), and while an edit tool is on, the
+        supervoxel detail of the view and the parents a split relabels."""
+        edits, s = self.edits, self.session
+        vis = [int(v) for v in visible(self.state["segments"])]
+        tool_on = bool(s.mode or s.multicut.root is not None or s.path_points or self._tool)
+        splitting = s.mode == "cut" or s.multicut.root is not None
+        version = getattr(edits, "version", 0)
+        box = None
+        if tool_on and "xy" in self.layout_panes:
+            pane = self.panes["xy"]
+            lo = self.slice_world_nm(pane, 0, 0)
+            hi = self.slice_world_nm(pane, *pane.css)
+            dz = 2 * float(self.voxel_nm[2])
+            lo[2] -= dz
+            hi[2] += dz
+            box = (lo, hi)
+        key = (tuple(vis), tool_on, splitting, version,
+               None if box is None else tuple(np.round(np.concatenate(box) / 1000).astype(int)))
+        if key == self._prefetch_key:
+            return
+        self._prefetch_key = key
+        try:
+            if hasattr(edits, "prefetch_segment"):
+                for sid in vis:
+                    edits.prefetch_segment(sid)
+            if box is not None and hasattr(edits, "prefetch_view"):
+                for sid in vis:
+                    edits.prefetch_view(sid, *box)
+            pals = [p for d in self._view_pals.values() for p in d.values()]
+            if splitting and vis and pals and hasattr(edits, "prefetch_parents"):
+                roots = set()
+                for sid in vis:
+                    roots.update(edits.segment_base_roots(sid))
+                svs = np.unique(np.concatenate(pals))
+                edits.prefetch_parents(svs[svs != 0], roots)
+        except Exception:  # noqa: BLE001 - warming is best effort
+            logger.debug("prefetch failed", exc_info=True)
+
     def _prefetch_mesh(self, root) -> None:
         for mid in self._mesh_ids(root):
             self._submit_mesh(mid)
@@ -1418,8 +1464,11 @@ class Viewer:
                                  (rr, cc), data[np.ix_(lv, lu)]))
             out += (gray * cfg["image"]["opacity"])[..., None]
         if cfg["segmentation"]["visible"]:
+            pals = self._view_pals[pane.name] = {}
+
             def put(rr, cc, data, lv, lu, key=None):
                 pal, idx = data
+                pals[key] = pal
                 lut = self._tile_lut(key, pal)
                 if lut is None:
                     return
@@ -1582,7 +1631,11 @@ class Viewer:
             pane.inflight += 1
             data = buf.getvalue()
             self.perf[name] = round((time.perf_counter() - t0) * 1000, 1)
-            self._emit("frame", (name, pane.seq, data))
+            # The view the frame shows (centre nm, nm per pixel): the client
+            # draws frames shifted to its predicted position during a drag.
+            view = (*(float(c) for c in self.pos_nm()),
+                    float(self.state["crossSectionScale"]) * self.canonical_nm)
+            self._emit("frame", (name, pane.seq, data, view))
             if self.recorder is not None and self.recorder.frames_dir:
                 self.recorder.frame(name, pane.seq, data)
         # Panes not in the layout carry no work.
