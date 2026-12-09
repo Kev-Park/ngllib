@@ -229,7 +229,9 @@ class LocalEdits:
         ran through goes to the piece holding most of its supervoxels."""
         seg = self._segments.get(int(segment_id))
         if seg is None:
-            return {"roots": [int(segment_id)], "l2": []}
+            # A synthetic id no longer held (undone, or from another sandbox)
+            # has nothing to draw and must not be asked of the mesh server.
+            return {"roots": [] if self.is_local(segment_id) else [int(segment_id)], "l2": []}
         roots = sorted(i for k, i in seg.nodes if k == "root")
         l2 = {i for k, i in seg.nodes if k == "l2"}
         with self._lock:

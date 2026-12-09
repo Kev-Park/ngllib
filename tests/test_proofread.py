@@ -684,3 +684,11 @@ def test_proofreading_env_routes_verbs(fake_renderer):
     act(12, 6)
     _, _, _, _, info = act(13)
     assert info["proofread"]["path"]["nm"] is not None
+
+
+def test_unknown_synthetic_id_has_no_mesh_parts():
+    from ngllib.proofread.local import SYNTHETIC_BASE
+
+    e = edits()
+    assert e.mesh_parts(SYNTHETIC_BASE + 12345) == {"roots": [], "l2": []}
+    assert e.mesh_parts(R1) == {"roots": [R1], "l2": []}
