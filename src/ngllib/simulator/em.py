@@ -12,7 +12,9 @@ so repointing it can no longer leave the simulator on a different dataset.
 
 from __future__ import annotations
 
+import multiprocessing
 import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -476,6 +478,93 @@ def worker_region_svs(source: Source, pos, xs_scale, factor: float = 1.6):
     return None if ids is None else np.unique(ids)
 
 
+def _decode_draco(blobs) -> list[tuple[np.ndarray, np.ndarray]]:
+    import DracoPy
+
+    out = []
+    for b in blobs:
+        try:
+            d = DracoPy.decode(b)
+        except Exception:  # noqa: BLE001 - a corrupt fragment is skipped
+            continue
+        out.append((np.asarray(d.points, dtype="f4").reshape(-1, 3),
+                    np.asarray(d.faces, dtype="i4").reshape(-1, 3)))
+    return out
+
+
+class GrapheneMeshFetcher:
+    """A whole segment's mesh from a graphene source, loaded the way the
+    browser loads it: one manifest, many parallel (byte-range) downloads, and
+    decoding spread over processes as batches arrive -- no stitching.
+
+    CloudVolume's `mesh.get` decodes fragments one by one and stitches them,
+    which took 31.7 s for a 523-fragment Sandbox neuron that FlyWire shows in
+    ~4 s; this path took 5.5 s before decoding moved to processes (2026-12-09).
+    Fragments the manifest lists but storage lacks are skipped, so the
+    manifest is requested unverified (half the time).
+    """
+
+    BATCH = 64
+
+    def __init__(self, seg_url: str, threads: int = 32, decode_procs: int = 6):
+        from cloudvolume import CloudVolume
+
+        self._cv = CloudVolume(seg_url, use_https=True, progress=False)
+        self._threads = threads
+        self._procs = decode_procs
+        self._pool = None
+
+    def _decode_pool(self):
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(
+                self._procs, mp_context=multiprocessing.get_context("spawn"))
+        return self._pool
+
+    def _requests(self, root: int) -> list[tuple[str, dict]]:
+        m, meta = self._cv.mesh, self._cv.meta
+        level = min(meta.decode_layer_id(root), getattr(meta, "max_meshed_layer", 99))
+        manifest = m.fetch_manifest(root, level=level, return_segids=True, verify=False)
+        base = m.meta.join(meta.cloudpath, m.meta.mesh_path)
+        if hasattr(m, "parse_manifest_filenames"):          # sharded: initial byte ranges + dynamic files
+            lists = m.parse_manifest_filenames(manifest)
+            dyn = m.meta.join(base, m.meta.unsharded_mesh_dir)
+            ini = m.meta.join(base, m.meta.sharded_mesh_dir)
+            return ([(dyn, {"path": f}) for f in lists["dynamic"]]
+                    + [(ini, {"path": m.meta.join(layer, f), "start": s, "end": s + n})
+                       for layer, f, s, n, _ in lists["initial"]])
+        return [(base, {"path": f}) for f in manifest["fragments"] if f]
+
+    def get(self, root: int) -> tuple[np.ndarray, np.ndarray]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from cloudfiles import CloudFiles
+
+        secrets = self._cv.mesh.config.secrets
+        reqs = self._requests(int(root))
+        batches = [reqs[i:i + self.BATCH] for i in range(0, len(reqs), self.BATCH)]
+
+        def download(batch):
+            blobs = []
+            for path in {p for p, _ in batch}:
+                got = CloudFiles(path, secrets=secrets, num_threads=self._threads).get(
+                    [r for p, r in batch if p == path])
+                blobs += [f["content"] for f in got if f["content"]]
+            return blobs
+
+        pool = self._decode_pool()
+        decoding = []
+        with ThreadPoolExecutor(4) as dl:
+            for blobs in dl.map(download, batches):        # decode each batch as it lands
+                if blobs:
+                    decoding.append(pool.submit(_decode_draco, blobs))
+        parts = [p for fut in decoding for p in fut.result()]
+        if not parts:
+            raise IndexError(f"no mesh fragments for segment {root}")
+        offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
+        return (np.concatenate([v for v, _ in parts]),
+                np.concatenate([f + o for (_, f), o in zip(parts, offsets)]).astype("i4"))
+
+
 class FragmentStore:
     """Level-2 mesh fragments of a graphene source, with a byte-bounded LRU.
 
@@ -603,31 +692,33 @@ class MeshStore:
         if hit is not None:
             self._meshes.move_to_end(key)
             return hit
-        mesh = None
-        for want in range(lod, -1, -1):
-            try:
-                m = self._vol.mesh.get(int(root_id), lod=want)
-            except Exception:      # noqa: BLE001 - level absent for this id
-                continue
-            mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
-            break
-        if mesh is None:
-            try:
-                m = self._vol.mesh.get(int(root_id))
-            except Exception:
-                # A static export (mesh_url) lacks roots made after it -- e.g.
-                # ones from an older timestamp; the graphene source has them all.
-                if not self.source.dataset.mesh_url:
-                    raise
-                if self._fallback is None:
-                    from cloudvolume import CloudVolume
-
-                    self._fallback = CloudVolume(self.source.dataset.seg_url, use_https=True,
-                                                 progress=False)
-                m = self._fallback.mesh.get(int(root_id))
-            mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
-        entry = (np.asarray(mesh.vertices, dtype="f4"),
-                 np.asarray(mesh.faces, dtype="i4"))
+        mesh = entry = None
+        dataset = getattr(getattr(self, "source", None), "dataset", None)
+        graphene = dataset is not None and dataset.seg_url.startswith("graphene://")
+        if graphene and not dataset.mesh_url:
+            # Graphene meshes have one level; load them as the browser does.
+            entry = self._graphene().get(int(root_id))
+        else:
+            for want in range(lod, -1, -1):
+                try:
+                    m = self._vol.mesh.get(int(root_id), lod=want)
+                except Exception:      # noqa: BLE001 - level absent for this id
+                    continue
+                mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
+                break
+            if mesh is None:
+                try:
+                    m = self._vol.mesh.get(int(root_id))
+                    mesh = m[int(root_id)] if hasattr(m, "get") or isinstance(m, dict) else m
+                except Exception:
+                    # A static export (mesh_url) lacks roots made after it --
+                    # e.g. ones from an older timestamp; graphene has them all.
+                    if not graphene:
+                        raise
+                    entry = self._graphene().get(int(root_id))
+        if entry is None:
+            entry = (np.asarray(mesh.vertices, dtype="f4"),
+                     np.asarray(mesh.faces, dtype="i4"))
         self._meshes[key] = entry
         self._bytes += entry[0].nbytes + entry[1].nbytes
         # Never evict the entry just inserted, even if it alone exceeds the
@@ -636,6 +727,11 @@ class MeshStore:
             _, old = self._meshes.popitem(last=False)
             self._bytes -= old[0].nbytes + old[1].nbytes
         return entry
+
+    def _graphene(self) -> "GrapheneMeshFetcher":
+        if self._fallback is None:
+            self._fallback = GrapheneMeshFetcher(self.source.dataset.seg_url)
+        return self._fallback
 
     def drop(self, root_id: str, lod: int = 0) -> None:
         old = self._meshes.pop((root_id, lod), None)
