@@ -35,7 +35,7 @@ def settled(r, rid) -> bool:
     """Full-resolution mesh resident for every mesh drawing this segment."""
     parts = r._mesh_ids([rid])
     return all(r._renderer.has_mesh(p) and p not in r._mesh_fine and p not in r._mesh_futs
-               for p in parts)
+               and p not in r._fine_futs for p in parts)
 
 
 def visible(r, rid) -> bool:

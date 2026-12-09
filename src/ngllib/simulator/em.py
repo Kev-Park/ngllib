@@ -437,10 +437,12 @@ def worker_mesh(source: Source, root_id: str, lod: int = 0):
     store = _WORKER_MESHES.get(source)
     if store is None:
         store = _WORKER_MESHES[source] = MeshStore(source)
-    v, f = store.get(root_id, lod)
+    entry = store.get(root_id, lod)
+    v, f = entry[0], entry[1]
     full = store.is_full(root_id, lod)
     store.drop(root_id, lod)  # worker-side RAM cache would only grow
-    return (v, *_normals_and_faces(v, f), full)
+    vn = entry[2] if len(entry) > 2 else _normals_and_faces(v, f)[0]   # graphene: decoded with them
+    return (v, vn, f, full)
 
 
 def worker_mesh_warm(source: Source) -> bool:
@@ -489,7 +491,10 @@ def worker_region_svs(source: Source, pos, xs_scale, factor: float = 1.6):
     return None if ids is None else np.unique(ids)
 
 
-def _decode_draco(blobs) -> list[tuple[np.ndarray, np.ndarray]]:
+def _decode_draco(blobs) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """(vertices, faces, vertex normals) per fragment. Fragments share no
+    vertices, so per-fragment normals equal those of the concatenated mesh --
+    computed here, in parallel, instead of in one pass afterwards."""
     import DracoPy
 
     out = []
@@ -498,8 +503,9 @@ def _decode_draco(blobs) -> list[tuple[np.ndarray, np.ndarray]]:
             d = DracoPy.decode(b)
         except Exception:  # noqa: BLE001 - a corrupt fragment is skipped
             continue
-        out.append((np.asarray(d.points, dtype="f4").reshape(-1, 3),
-                    np.asarray(d.faces, dtype="i4").reshape(-1, 3)))
+        v = np.asarray(d.points, dtype="f4").reshape(-1, 3)
+        f = np.asarray(d.faces, dtype="i4").reshape(-1, 3)
+        out.append((v, f, _normals_and_faces(v, f)[0]))
     return out
 
 
@@ -581,9 +587,10 @@ class GrapheneMeshFetcher:
         parts = [p for res in decoding for p in res.get()]
         if not parts:
             raise IndexError(f"no mesh fragments for segment {root}")
-        offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
-        return (np.concatenate([v for v, _ in parts]),
-                np.concatenate([f + o for (_, f), o in zip(parts, offsets)]).astype("i4"))
+        offsets = np.cumsum([0] + [len(v) for v, _, _ in parts[:-1]])
+        return (np.concatenate([v for v, _, _ in parts]),
+                np.concatenate([f + o for (_, f, _), o in zip(parts, offsets)]).astype("i4"),
+                np.concatenate([n for _, _, n in parts]))
 
 
 class FragmentStore:

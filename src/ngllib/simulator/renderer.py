@@ -302,6 +302,10 @@ class SimulatorRenderer:
         self._mesh_t0: dict[str, tuple] = {}
         # Segments showing a COARSE mesh, still owed the full-resolution one.
         self._mesh_fine: set[str] = set()
+        # Live mode: full-resolution fetches started alongside the coarse one
+        # (on the other mesh worker), and the segments they have put on screen.
+        self._fine_futs: dict[str, Any] = {}
+        self._fine_loaded: set[str] = set()
         # Speculative candidate prefetch (zmax-left v3): coarse meshes for the
         # largest on-slice 2D-pane segments, fetched BEFORE any selection so a
         # hop's visual payoff isn't delayed by the fetch. Futures are claimed
@@ -415,6 +419,10 @@ class SimulatorRenderer:
         self._mesh_due.clear()
         self._mesh_t0.clear()
         self._mesh_fine.clear()
+        for fut in self._fine_futs.values():
+            fut.cancel()
+        self._fine_futs.clear()
+        self._fine_loaded.clear()
         if self._warm_fut is not None:
             self._warm_fut.cancel()
             self._warm_fut = None
@@ -702,9 +710,20 @@ class SimulatorRenderer:
         pools = self._pools()
         return pools[self._pool_shard % len(pools)]
 
-    def _mesh_pool(self) -> ProcessPoolExecutor:
+    def _mesh_pool(self, offset: int = 0) -> ProcessPoolExecutor:
         pools = self._mesh_pools()
-        return pools[self._pool_shard % len(pools)]
+        return pools[(self._pool_shard + offset) % len(pools)]
+
+    def _concurrent_fine(self) -> bool:
+        """Live mode on a multi-level mesh source: fetch the full level at the
+        same time as the coarse one instead of after it. Sequentially the two
+        waits added up (coarse 1.1 s, then full 1.9 s on one FlyWire neuron);
+        in parallel the full mesh is on screen after the slower of the two.
+        Graphene-only sources have one level, so nothing to overlap."""
+        if self.edits is None:
+            return False
+        ds = self.dataset
+        return bool(ds.mesh_url) or not ds.seg_url.startswith("graphene://")
 
     _POOL_HEAL_LOCK = threading.Lock()
 
@@ -1121,12 +1140,35 @@ class SimulatorRenderer:
                                                    parts["roots"], parts["l2"], lod)
                 else:
                     fut = self._mesh_pool().submit(worker_mesh, self.source, rid, lod)
+                if (lod != 0 and parts is None and rid not in self._fine_futs
+                        and self._concurrent_fine()):
+                    self._fine_futs[rid] = self._mesh_pool(1).submit(
+                        worker_mesh, self.source, rid, 0)
                 self._mesh_futs[rid] = (lod, fut)
                 self._mesh_due[rid] = self._steps + self._mesh_lag
                 self._mesh_t0[rid] = (time.monotonic(), self._steps)
             except Exception as e:  # noqa: BLE001
                 logger.warning("mesh submit for %s failed (%s)", rid, e)
                 self._heal_mesh_pools(e)
+        for rid in list(self._fine_futs):
+            fut = self._fine_futs[rid]
+            if not (fut.done() or block):
+                continue
+            del self._fine_futs[rid]
+            try:
+                v, vn, f, *_ = fut.result(timeout=240)
+            except Exception as e:  # noqa: BLE001 - the coarse path still refines
+                logger.warning("full mesh fetch for segment %s failed (%s)", rid, e)
+                continue
+            self._renderer.load_mesh(rid, v, f, normals=vn, replace=True)
+            self._record_mesh_zmax(rid, v)
+            self._mesh_fine.discard(rid)
+            self._fine_loaded.add(rid)
+            pending = self._mesh_futs.pop(rid, None)      # the coarse one is now moot
+            if pending is not None:
+                pending[1].cancel()
+                self._mesh_due.pop(rid, None)
+                self._mesh_t0.pop(rid, None)
         for rid in list(self._mesh_futs):
             lod, fut = self._mesh_futs[rid]
             # meshblock waits only for segments with NO mesh at all; in-flight
@@ -1150,12 +1192,18 @@ class SimulatorRenderer:
                 # then there is nothing to refine, and refetching it doubled
                 # the time to a settled mesh.
                 full = lod == 0 or bool(rest and rest[0])
+                if rid in self._fine_loaded and self._renderer.has_mesh(rid):
+                    continue                  # the full level landed first; keep it
                 self._renderer.load_mesh(rid, v, f, normals=vn, replace=full)
                 self._record_mesh_zmax(rid, v)
             except Exception as e:  # noqa: BLE001
                 logger.warning("mesh fetch for segment %s failed (%s)", rid, e)
                 continue
             if full:
+                dup = self._fine_futs.pop(rid, None)   # its twin full request is now moot
+                if dup is not None:
+                    dup.cancel()
+            if full or rid in self._fine_futs:   # nothing left to refine, or already on its way
                 self._mesh_fine.discard(rid)
             else:
                 # Coarse level is on screen; queue the refinement.
