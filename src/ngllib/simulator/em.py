@@ -500,8 +500,9 @@ class GrapheneMeshFetcher:
     CloudVolume's `mesh.get` decodes fragments one by one and stitches them,
     which took 31.7 s for a 523-fragment Sandbox neuron that FlyWire shows in
     ~4 s; this path took 5.5 s before decoding moved to processes (2026-12-09).
-    Fragments the manifest lists but storage lacks are skipped, so the
-    manifest is requested unverified (half the time).
+    The manifest must be VERIFIED: that is when the server adds the byte
+    offsets of sharded fragments (unverified, every sharded name failed to
+    parse).
     """
 
     BATCH = 64
@@ -523,7 +524,7 @@ class GrapheneMeshFetcher:
     def _requests(self, root: int) -> list[tuple[str, dict]]:
         m, meta = self._cv.mesh, self._cv.meta
         level = min(meta.decode_layer_id(root), getattr(meta, "max_meshed_layer", 99))
-        manifest = m.fetch_manifest(root, level=level, return_segids=True, verify=False)
+        manifest = m.fetch_manifest(root, level=level, return_segids=True, verify=True)
         base = m.meta.join(meta.cloudpath, m.meta.mesh_path)
         if hasattr(m, "parse_manifest_filenames"):          # sharded: initial byte ranges + dynamic files
             lists = m.parse_manifest_filenames(manifest)
