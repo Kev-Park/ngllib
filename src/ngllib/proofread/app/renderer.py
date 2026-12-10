@@ -1,0 +1,172 @@
+"""The proofreading viewer engine as an `Environment` backend.
+
+`ViewerRenderer` is a `ngllib.renderer.Renderer` over `HeadlessViewer`: the
+engine a proofreader's browser talks to draws the agent's observation, and the
+agent's clicks go through the same bindings a mouse does. Everything else --
+spaces, rewards, episode bookkeeping, the wrappers and policies built on
+`Environment` -- is unchanged, so an agent trained on the other backends runs
+here and the reverse.
+
+The frame keeps the shared capture geometry (`PaneLayout`): the cross-section
+on the left half, the 3D view on the right, under a band the height of
+Neuroglancer's toolbar (black: the viewer's own chrome is HTML, not pixels the
+engine draws).
+
+By default an observation waits until everything it shows has loaded, so it
+does not depend on timing; with the disk cache (`ngllib.proofread.cache`) a
+place seen before costs no request. `wait=False` returns what is loaded, as a
+person sees a view fill in.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+from typing import Any
+
+import numpy as np
+
+from ... import state as S
+from ...dataset import DatasetSpec, ngl_state_from_viewer, split_state_url
+from ...errors import RendererError
+from ...events import EventLog
+from ...renderer import PaneLayout
+from .headless import HeadlessViewer
+from .viewer import DATASETS
+
+logger = logging.getLogger(__name__)
+TOOLBAR_CSS = 34            # Neuroglancer's layer bar: 17 captured px at the calibrated 0.5
+VIEW_KEYS = ("position", "crossSectionScale", "projectionScale", "projectionOrientation", "segments")
+
+
+class ViewerRenderer:
+    warm_after_steps = 0    # warming is background fetches: start at once
+
+    def __init__(self, *, window_size: tuple[int, int] = (1800, 900), capture_scale: float = 0.5,
+                 image_size: tuple[int, int] | None = None, left_pane: bool = False,
+                 right_pane: bool = True, dataset: str = "public", wait: bool = True,
+                 step_timeout: float = 15.0, reset_timeout: float = 60.0,
+                 coarse_meshes: bool = True, fetch_workers: int = 2):
+        self.layout = PaneLayout(window_size=window_size, capture_scale=capture_scale,
+                                 image_size=image_size, left_pane=left_pane, right_pane=right_pane)
+        if dataset not in DATASETS:
+            raise ValueError(f"dataset must be one of {sorted(DATASETS)}")
+        self.dataset_key = dataset
+        spec = DATASETS[dataset]
+        self.dataset = DatasetSpec(em_url=spec["em"], seg_url=spec["seg"],
+                                   voxel_nm=tuple(spec["voxel_nm"]), mesh_url=spec["mesh"])
+        self.wait = wait
+        self.step_timeout = float(step_timeout)
+        self.reset_timeout = float(reset_timeout)
+        self._coarse = coarse_meshes
+        self._fetch_workers = int(fetch_workers)
+        self.events = EventLog(path_template="")     # replaced by the environment
+        self.hv: HeadlessViewer | None = None
+        self._after_reset = False
+        self.timeouts = 0                            # observations returned before they were complete
+
+    # ------------------------------------------------------------------ geometry
+
+    @property
+    def _pane_css(self) -> tuple[int, int]:
+        W, H = self.layout.window_size
+        return W // 2, H - TOOLBAR_CSS
+
+    def _pane_at(self, x: float, y: float):
+        """(pane name, x, y in that pane's CSS px), or None on the toolbar."""
+        if y < TOOLBAR_CSS:
+            return None
+        half = self.layout.window_size[0] // 2
+        return ("xy", x, y - TOOLBAR_CSS) if x < half else ("3d", x - half, y - TOOLBAR_CSS)
+
+    # ------------------------------------------------------------------ state
+
+    def _viewer_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        st = S.coerce(state)
+        out = copy.deepcopy(self._base)
+        out.update({k: copy.deepcopy(st[k]) for k in VIEW_KEYS})
+        return out
+
+    def default_state(self) -> dict[str, Any]:
+        return S.coerce({k: copy.deepcopy(v) for k, v in DATASETS[self.dataset_key]["start"].items()
+                         if k in VIEW_KEYS})
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def open(self) -> None:
+        if self.hv is not None:
+            return
+        settings = {"segmentation": {"meshResolution": "coarse"}} if self._coarse else {}
+        try:
+            self.hv = HeadlessViewer(self.dataset_key, panes={"xy": self._pane_css, "3d": self._pane_css},
+                                     scale=self.layout.capture_scale, layout="xy-3d",
+                                     state={"settings": settings}, fetch_workers=self._fetch_workers)
+        except Exception as e:  # noqa: BLE001 - one error type for the environment
+            raise RendererError(f"viewer engine failed to start: {type(e).__name__}: {e}") from e
+        v = self.hv.viewer
+        if v.gl is None:
+            raise RendererError(v.gl_error or "viewer engine has no OpenGL context")
+        # What a state from the environment does not carry: layout and settings.
+        self._base = {k: copy.deepcopy(val) for k, val in v.state.items() if k not in VIEW_KEYS}
+
+    def close(self) -> None:
+        if self.hv is not None:
+            self.hv.close()
+            self.hv = None
+
+    def warm(self, state: dict[str, Any]) -> None:
+        if self.hv is None:
+            return
+        try:
+            self.hv.prefetch(self._viewer_state(state))
+        except Exception as e:  # noqa: BLE001 - a hint only
+            logger.warning("viewer warm failed (%s)", e)
+
+    def reset_to(self, state: dict[str, Any] | str) -> None:
+        if isinstance(state, str):
+            state = ngl_state_from_viewer(split_state_url(state)[1])
+        self.open()
+        self.hv.reset(self._viewer_state(state))
+        self._after_reset = True
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        self.hv.send({"t": "cmd", "name": "set_state", "args": {"state": self._viewer_state(state)}})
+
+    def click(self, kind: str, x: float, y: float, modifiers: str) -> None:
+        at = self._pane_at(float(x), float(y))
+        if at is None:
+            return
+        pane, px, py = at
+        mods = {m.strip().lower() for m in (modifiers or "").split(",") if m.strip()}
+        keys = {"ctrl": "ctrl" in mods or "control" in mods, "shift": "shift" in mods, "alt": "alt" in mods}
+        base = {"pane": pane, "x": px, "y": py, **keys}
+        if kind == "double_click":
+            self.hv.send({"t": "dblclick", **base})
+        elif kind in ("left_click", "right_click"):
+            button = 0 if kind == "left_click" else 2
+            self.hv.send({"t": "down", "button": button, **base}, {"t": "up", "button": button, **base})
+        else:
+            raise ValueError(f"unknown click kind {kind!r}")
+
+    def observe(self) -> tuple[dict[str, Any], np.ndarray]:
+        hv = self.hv
+        if self.wait or self._after_reset:
+            if not hv.settle(self.reset_timeout if self._after_reset else self.step_timeout):
+                self.timeouts += 1
+        self._after_reset = False
+        panes = hv.render()
+        state = S.coerce({k: copy.deepcopy(hv.viewer.state[k]) for k in VIEW_KEYS if k in hv.viewer.state})
+        return state, self._frame(panes)
+
+    def _frame(self, panes: dict[str, np.ndarray]) -> np.ndarray:
+        H, W, _ = self.layout.frame_shape
+        both = self.layout.left_pane and self.layout.right_pane
+        pw = W // 2 if both else W
+        top = round(TOOLBAR_CSS * self.layout.capture_scale)
+        frame = np.zeros((H, W, 3), dtype=np.uint8)
+        names = [n for n, on in (("xy", self.layout.left_pane), ("3d", self.layout.right_pane)) if on]
+        for i, name in enumerate(names):
+            img = panes[name]
+            h, w = min(img.shape[0], H - top), min(img.shape[1], pw)
+            frame[top:top + h, i * pw:i * pw + w] = img[:h, :w]
+        return frame
