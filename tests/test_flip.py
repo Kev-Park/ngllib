@@ -149,6 +149,36 @@ def test_pairs_only_table_drives_labels(tmp_path):
     assert t.segment_at(np.array([3 * 16 + 1, 0.0, 0.0])) == B_OLD   # B atom detached
 
 
+def test_compose_pairs_matches_the_per_pixel_rule_on_random_labels():
+    from ngllib.simulator.em import compose_pairs
+    rng = np.random.default_rng(0)
+    new = rng.integers(1, 9, size=(40, 30, 2)).astype(np.uint64)
+    old = rng.integers(100, 108, size=new.shape).astype(np.uint64)
+    pairs = {(int(o), int(n)): int(rng.integers(900, 910)) for o, n in
+             zip(rng.integers(100, 108, 20), rng.integers(1, 9, 20))}
+    want = np.array([pairs.get((int(o), int(n)), int(n)) for o, n in zip(old.ravel(), new.ravel())],
+                    np.uint64).reshape(new.shape)
+    assert np.array_equal(compose_pairs(new, old, pairs), want)
+
+
+def test_tile_without_a_paired_label_skips_the_old_snapshot(tmp_path):
+    p = tmp_path / "local.npz"
+    np.savez(p, pair_old=np.array([B_OLD], np.uint64), pair_new=np.array([X], np.uint64),
+             pair_out=np.array([B_OLD], np.uint64))
+    ds = DatasetSpec(em_url="precomputed://em", seg_url="precomputed://new", voxel_nm=(4.0, 4.0, 40.0),
+                     flip_seg_url="precomputed://old", flip_table=str(p))
+    t = EMTiles(Source(ds))
+    new = np.full((4, 4, 1), W, np.uint64); new[3, :, :] = X       # X only in the last row
+    old = np.full((4, 4, 1), B_OLD, np.uint64)
+    vols = {"seg": _Vol(new), "flip": _Vol(old)}
+    asked = []
+    t._seg_vol = lambda target, which="seg": (asked.append(which), vols[which])[1]
+    lab, _ = t._labels(0.0, np.s_[0:3, 0:4, 0:1])                  # no X here
+    assert asked == ["seg"] and (lab == W).all()
+    lab, _ = t._labels(0.0, np.s_[0:4, 0:4, 0:1])
+    assert "flip" in asked and (lab[3] == B_OLD).all() and (lab[:3] == W).all()
+
+
 # ---- prebuilt flip meshes -------------------------------------------------
 
 def test_subtract_near_drops_faces_on_the_atom_and_reindexes():

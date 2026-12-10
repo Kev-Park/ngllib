@@ -53,9 +53,13 @@ def compose_pairs(new, old, pairs: dict[tuple[int, int], int]):
     new = np.asarray(new); old = np.asarray(old)
     if not pairs:
         return new
-    stacked = np.stack([old.reshape(-1), new.reshape(-1)], 1)
-    uniq, inv = np.unique(stacked, axis=0, return_inverse=True)
-    out_u = np.array([pairs.get((int(a), int(b)), int(b)) for a, b in uniq], dtype=new.dtype)
+    # distinct (old, new) pairs through three 1-D uniques: np.unique(axis=0) on
+    # the stacked labels cost ~250 ms per pane tile (2026-12-10), this ~10x less
+    un, i_n = np.unique(new.reshape(-1), return_inverse=True)
+    uo, i_o = np.unique(old.reshape(-1), return_inverse=True)
+    key, inv = np.unique(i_o.reshape(-1).astype(np.int64) * len(un) + i_n.reshape(-1), return_inverse=True)
+    out_u = np.array([pairs.get((int(a), int(b)), int(b)) for a, b in zip(uo[key // len(un)], un[key % len(un)])],
+                     dtype=new.dtype)
     return out_u[inv.reshape(-1)].reshape(new.shape)
 
 
@@ -274,13 +278,16 @@ class EMTiles:
         return self._vols[("sv", res_nm)]
 
     def _flip(self):
-        """(flip, allow, pairs, svs) for this dataset, or None when it has no flip."""
+        """(flip, allow, pairs, svs, pair_new) for this dataset, or None when it
+        has no flip. `pair_new`: the sorted new-snapshot labels some atom redraws."""
         ds_ = self.dataset
         if not (ds_.flip_table and (ds_.flip_seg_url or ds_.flip_sv_url)):
             return None
         if "flip_table" not in self._vols:
-            self._vols["flip_table"] = (*load_flip_table(ds_.flip_table), load_flip_pairs(ds_.flip_table),
-                                        load_flip_svs(ds_.flip_table) if ds_.flip_sv_url else None)
+            pairs = load_flip_pairs(ds_.flip_table)
+            self._vols["flip_table"] = (*load_flip_table(ds_.flip_table), pairs,
+                                        load_flip_svs(ds_.flip_table) if ds_.flip_sv_url else None,
+                                        np.unique(np.array([b for _, b in pairs], dtype=np.uint64)))
         return self._vols["flip_table"]
 
     def _read(self, vol, sl):
@@ -295,11 +302,15 @@ class EMTiles:
         fl = self._flip()
         if fl is not None:
             new = lab
-            if self.dataset.flip_seg_url and (len(fl[0]) or fl[2]):
+            # An atom redraws a pixel only where its NEW label is some pair's, so
+            # a tile holding none of them needs no old snapshot at all (most
+            # tiles: saves the second read and its chunk-LRU memory).
+            atoms = bool(fl[2]) and bool(np.isin(np.unique(new), fl[4], assume_unique=True).any())
+            if self.dataset.flip_seg_url and (len(fl[0]) or atoms):
                 old = self._read(self._seg_vol(target_res_nm, "flip"), sl)
                 if len(fl[0]):
                     lab = compose_flip(new, old, fl[0], fl[1], exact=vol.mip == 0)
-                if fl[2]:
+                if atoms:
                     # Atoms key on BOTH labels, so they are evaluated on the raw
                     # snapshots and override the whole-segment rule.
                     atom = compose_pairs(new, old, fl[2])
