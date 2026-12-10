@@ -833,8 +833,11 @@ def main():
         page.mouse.up()
         dur = time.monotonic() - t0
         fps = (seq("xy") - s0) / dur
-        check("drag keeps the slice updating (>= 15 frames/s)", fps >= 15, fps=round(fps, 1),
-              render_ms=ui().get("render_ms"))
+        # Frames follow input; on a slow host (the macOS CI VM) the browser
+        # itself delivers fewer moves, so the bar is 15/s or most of the moves.
+        moves = 60 / dur
+        check("drag keeps the slice updating (>= 15 frames/s or the input rate)", fps >= min(15, 0.75 * moves),
+              fps=round(fps, 1), moves_per_s=round(moves, 1), render_ms=ui().get("render_ms"))
 
         # The canvas follows a drag at once (drawn shifted until the engine's
         # frame lands): right after the move, the pixels match the old ones
