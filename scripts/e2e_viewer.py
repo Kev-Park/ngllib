@@ -851,12 +851,18 @@ def main():
         page.mouse.down()
         for i in range(1, 9):
             page.mouse.move(cx + 5 * i, cy)
-        after = np.asarray(page.evaluate(row), float)
+        # The page draws on its next animation frame: read after two, or the
+        # canvas can still be one mouse move behind on a slow machine.
+        after = np.asarray(page.evaluate(
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(%s))))" % row), float)
         page.mouse.up()
         k = 40
-        shifted = float(np.abs(after[k + 50:-50] - before[50:-50 - k]).mean())
-        still = float(np.abs(after[k + 50:-50] - before[k + 50:-50]).mean())
-        check("canvas follows the drag immediately", shifted < still, shifted=round(shifted, 1), unshifted=round(still, 1))
+
+        def diff(j):
+            return float(np.abs(after[80 + j:-80] - before[80:-80 - j]).mean()) if j else                 float(np.abs(after[80:-80] - before[80:-80]).mean())
+        shifted, still = diff(k), diff(0)
+        check("canvas follows the drag immediately", shifted < still, shifted=round(shifted, 1), unshifted=round(still, 1),
+              shows_shift_px=min(range(0, 61), key=diff))
 
         # ---------------------------------------------------------- robustness
         page.set_viewport_size({"width": 1100, "height": 700})
