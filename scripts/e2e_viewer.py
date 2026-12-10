@@ -770,7 +770,7 @@ def main():
             touch("touchStart", [(tx + 60, ty + 30)])
             time.sleep(0.8)
             touch("touchEnd", [])
-            ok = wait(lambda: abs(pos()[0] - p0[0]) > 5, 5)
+            ok = wait(lambda: pos()[0] - p0[0] > 1 and pos()[1] - p0[1] > 0.5, 5)   # toward (+x, +y), any zoom
             check("touch: hold moves to the touched point", bool(ok), before=p0, after=pos())
             n0 = [s["id"] for s in ui()["segments"] if s["visible"]]
             for _ in range(2):
