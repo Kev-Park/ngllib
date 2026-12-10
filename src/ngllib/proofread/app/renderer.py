@@ -14,8 +14,13 @@ engine draws).
 
 By default an observation waits until everything it shows has loaded, so it
 does not depend on timing; with the disk cache (`ngllib.proofread.cache`) a
-place seen before costs no request. `wait=False` returns what is loaded, as a
-person sees a view fill in.
+place seen before costs no request. That is only fast where places repeat: a
+jump to a place never seen is a round trip to the data servers (1-2 s
+measured on FlyWire). `wait=False` returns what is loaded, as a person sees a
+view fill in and as the simulator backend's 2D pane does; `step_timeout`
+bounds the wait instead (0.1 = at most 100 ms per step). The first
+observation of an episode always waits. `incomplete / observations` says how
+often a frame was drawn with something still loading.
 """
 
 from __future__ import annotations
@@ -67,6 +72,8 @@ class ViewerRenderer:
         self.timeouts = 0                            # observations returned before they were complete
         self.timeout_kinds: dict[str, int] = {}      # what they were still waiting for
         self.wait_seconds = 0.0                      # time spent waiting for views to complete
+        self.observations = 0
+        self.incomplete = 0                          # observations drawn while something was still loading
 
     # ------------------------------------------------------------------ geometry
 
@@ -170,6 +177,8 @@ class ViewerRenderer:
                                    hv.viewer.tiles.pending(), hv.viewer.tiles.failures, hv.viewer.tiles.last_error)
         self._after_reset = False
         panes = hv.render()
+        self.observations += 1
+        self.incomplete += hv.loading()
         state = S.coerce({k: copy.deepcopy(hv.viewer.state[k]) for k in VIEW_KEYS if k in hv.viewer.state})
         return state, self._frame(panes)
 
