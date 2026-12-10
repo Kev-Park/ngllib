@@ -39,18 +39,16 @@ def test_planted_errors_are_in_the_graph(world):
     assert len(g.l2_edges(r)) > 0                             # the merged neurites are connected
     split = [x for x in np.unique(g.root) if x != r and len(g.leaves(x)) and
              (g.roots(g.leaves(x)) == x).all()]
-    assert len(split) > N_MIN_ROOTS
+    assert len(split) > 20
 
 
-N_MIN_ROOTS = 20
 
 
 def test_local_edits_split_and_merge(world):
     _, g = world
     e = LocalEdits(g, demo.GEOM, server_cut=False)
     r = demo.root_id(1)
-    svs = g.leaves(r)
-    a, b = int(svs[0]), int(svs[-1])
+    a, b = (int(x) for x in g.atomic_edges(r, None)[0])      # neighbours: the local cut reaches them
     pts = lambda s: (s, tuple(float(c) for c in demo.GEOM.chunk_center_nm([s])[0]))   # noqa: E731
     res = e.split([pts(a)], [pts(b)])
     assert len(res.added) == 2
