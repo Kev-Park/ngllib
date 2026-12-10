@@ -424,6 +424,7 @@ class Viewer:
         self._mesh_failed: dict[str, float] = {}
         self._tile_roots: dict = {}       # seg tile key -> (edits version, roots)
         self._roots_pending: dict = {}    # seg tile key -> mapping future
+        self._map_wanted: dict = {}       # seg tile key -> palette, to be asked for together
         self._busy: str | None = None
         self._loading = None
         self._last_prefetch = 0.0
@@ -1451,7 +1452,20 @@ class Viewer:
 
     # ------------------------------------------------------------------ polling
 
+    def _flush_mapping(self) -> None:
+        """One mapping request for every tile drawn untinted since the last:
+        a new view's tiles land together, and the graph server answers one
+        large lookup much sooner than a dozen queued small ones."""
+        if not self._map_wanted:
+            return
+        wanted, self._map_wanted = self._map_wanted, {}
+        pals = list(wanted.values())
+        fut = self.edits.resolve_async(pals[0] if len(pals) == 1 else np.unique(np.concatenate(pals)))
+        for key in wanted:
+            self._roots_pending[key] = fut
+
     def _poll(self) -> None:
+        self._flush_mapping()
         landed = self.tiles.poll()
         if landed:
             names = {k[2] for k in landed}
@@ -1598,6 +1612,7 @@ class Viewer:
         # The view on screen comes first: leave it a share of the fetch slots.
         self.tiles.want(missing, "ahead", spare=self._fetch_workers)
         ready = not missing
+        unmapped = {}
         for k in keys:
             if k[0] != "segmentation" or self._ahead_roots.get(k) is True:
                 continue
@@ -1608,12 +1623,18 @@ class Viewer:
             if fut is None:
                 if self.edits.resolvable(data[0]):
                     self._ahead_roots[k] = True
-                    continue
-                fut = self._ahead_roots[k] = self.edits.resolve_async(data[0])
-            if fut.done():
+                else:
+                    unmapped[k] = data[0]
+                    ready = False
+            elif fut.done():
                 self._ahead_roots[k] = True
             else:
                 ready = False
+        if unmapped:                                  # one request for all of them
+            pals = list(unmapped.values())
+            fut = self.edits.resolve_async(pals[0] if len(pals) == 1 else np.unique(np.concatenate(pals)))
+            for k in unmapped:
+                self._ahead_roots[k] = fut
         for seg in visible(st.get("segments", [])):
             for mid in self._mesh_ids(seg):
                 self._submit_mesh(mid)
@@ -1752,12 +1773,13 @@ class Viewer:
         version = getattr(self.edits, "version", 0)
         entry = self._tile_roots.get(key)
         if entry is None or entry[0] != version:
-            if key in self._roots_pending:
+            if key in self._roots_pending or key in self._map_wanted:
                 return None
             if not self.edits.resolvable(pal):
                 # Never wait on the graph server in a frame: draw the tile
                 # untinted until its mapping lands (_poll re-renders then).
-                self._roots_pending[key] = self.edits.resolve_async(pal)
+                # Asked for with the frame's other tiles, in one request.
+                self._map_wanted[key] = pal
                 return None
             if len(self._tile_roots) > 20000:
                 self._tile_roots.clear()
@@ -1952,6 +1974,7 @@ class Viewer:
             count[0] += len(alpha)
         self._draw_layer("segmentation", pane, pos, W, H, wants, prefetch, put, pass_key=True)
         self.tiles.want(wants + prefetch, pane.name)
+        self._flush_mapping()
         return _blend(base, gidx, premul, alphas)
 
     def _draw_layer(self, layer, pane, pos, W, H, wants, prefetch, put, pass_key=False) -> None:

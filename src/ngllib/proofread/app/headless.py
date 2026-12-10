@@ -77,7 +77,7 @@ class HeadlessViewer:
         slices = [n for n in v.layout_panes if n != "3d"]
         return {"image": any(v._missing.get((n, "image")) for n in slices),
                 "segmentation": any(v._missing.get((n, "segmentation")) for n in slices),
-                "mapping": bool(v._roots_pending),
+                "mapping": bool(v._roots_pending or v._map_wanted),
                 "mesh": any(mid in v._mesh_futs for mid in v._draw_ids()[0]),
                 "edit": v._edit_fut is not None}
 
@@ -135,7 +135,7 @@ class HeadlessViewer:
     def idle(self, timeout: float = 0.05) -> None:
         """Sleep until a fetch in flight lands (or `timeout`)."""
         v = self.viewer
-        futs = [*v.tiles._futs.values(), *v._roots_pending.values(), *(f for _, f in v._mesh_futs.values()),
+        futs = [*v.tiles.waitables(), *v._roots_pending.values(), *(f for _, f in v._mesh_futs.values()),
                 *(f for f in v._ahead_roots.values() if f is not True)]
         if v._edit_fut is not None:
             futs.append(v._edit_fut[2])

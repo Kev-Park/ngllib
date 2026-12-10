@@ -85,13 +85,15 @@ class FakePool:
 
     def submit(self, fn, *args):
         self.calls.append(args)
+        if fn is slices.fetch_tiles:
+            return FakeFuture([np.zeros((2, 2), np.uint8) for _ in args[5]])
         return FakeFuture(np.zeros((2, 2), np.uint8))
 
 
 def test_tile_cache_caps_inflight_and_evicts():
     pool = FakePool()
     cache = slices.TileCache(pool, {"image": ("u", "image")}, budget_bytes=4 * 3, max_inflight=2)
-    keys = [("image", 0, "xy", 0, i, 0, (2, 2)) for i in range(5)]
+    keys = [("image", 0, "xy", i, 0, 0, (2, 2)) for i in range(5)]     # five sections: five fetches
     cache.want(keys)
     assert len(pool.calls) == 2
     assert len(cache.poll()) == 2
@@ -412,8 +414,8 @@ def test_an_owner_left_out_at_the_cap_is_listed_as_starved():
             return Future()
 
     cache = slices.TileCache(QueuedPool(), {"image": ("u", "image")}, max_inflight=2)
-    xy = [("image", 0, "xy", 0, i, 0, (2, 2)) for i in range(2)]
-    xz = [("image", 0, "xz", 0, i, 0, (2, 2)) for i in range(2)]
+    xy = [("image", 0, "xy", i, 0, 0, (2, 2)) for i in range(2)]       # two sections each: two fetches
+    xz = [("image", 0, "xz", i, 0, 0, (2, 2)) for i in range(2)]
     cache.want(xy, "xy")
     cache.want(xz, "xz")
     assert cache.starved == {"xz"} and not cache.has_room()
@@ -449,3 +451,30 @@ def test_a_cached_tile_needs_no_volume(tmp_path, monkeypatch):
     cache.save(cache.path("tiles", "image:nowhere://x", 0, "xy", 7, "1_2_4x4"), a=tile)
     got = slices.fetch_tile("nowhere://x", "image", 0, "xy", 7, 1, 2, (4, 4))
     assert np.array_equal(got, tile)
+
+
+def test_new_tiles_of_a_section_are_one_fetch():
+    pool = FakePool()
+    cache = slices.TileCache(pool, {"image": ("u", "image")}, max_inflight=1)
+    view = [("image", 0, "xy", 7, tu, tv, (2, 2)) for tv in range(2) for tu in range(3)]
+    cache.want(view, "xy")
+    assert len(pool.calls) == 1 and pool.calls[0][5] == [(k[4], k[5]) for k in view]   # one task under a cap of one
+    assert len(cache.waitables()) == 1 and cache.pending() == 6
+    assert len(cache.poll()) == 6 and all(cache.has(k) for k in view)
+    cache.want(view + [("image", 0, "xy", 7, 3, 0, (2, 2))], "xy")                     # a pan: only the new tile
+    assert len(pool.calls) == 2 and len(pool.calls[1]) == 8                            # fetch_tile's arguments
+
+
+def test_batched_tiles_equal_single_ones(monkeypatch):
+    vol = np.random.default_rng(0).integers(0, 255, (16, 12, 3, 1)).astype(np.uint8)
+    monkeypatch.setattr(slices, "_volume", lambda url, kind, mip: vol)
+    monkeypatch.delenv("NGL_APP_CACHE_DIR", raising=False)
+    for axis, shape, tiles in (("xy", (4, 4), [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]),   # a new view
+                               ("xy", (4, 4), [(0, 0), (1, 0), (2, 0), (3, 0), (3, 1), (3, 2)]),   # an L from a diagonal pan
+                               ("xz", (4, 1), [(1, 0), (2, 1)])):
+        got = slices.fetch_tiles("u", "image", 0, axis, 1, tiles, shape)
+        for (tu, tv), tile in zip(tiles, got):
+            assert np.array_equal(tile, slices.fetch_tile("u", "image", 0, axis, 1, tu, tv, shape))
+    pal, idx = slices.fetch_tiles("u", "segmentation", 0, "xy", 1, [(0, 0), (1, 0)], (4, 4))[1]
+    one = slices.fetch_tile("u", "segmentation", 0, "xy", 1, 1, 0, (4, 4))
+    assert np.array_equal(pal[idx], one[0][one[1]])

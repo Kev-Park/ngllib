@@ -74,29 +74,32 @@ def _volume(url: str, kind: str, mip: int):
     return vol
 
 
-def fetch_tile(url: str, kind: str, mip: int, axis: str, w: int, tu: int, tv: int,
-               shape: tuple[int, int]):
-    """One tile: uint8 (rows=v, cols=u) for an image, (palette uint64,
-    index uint16|uint32) for a segmentation."""
+def _tile_path(url, kind, mip, axis, w, tu, tv, shape):
+    return cache.path("tiles", f"{kind}:{url}", mip, axis, w, f"{tu}_{tv}_{shape[0]}x{shape[1]}")
+
+
+def _cutout(url, kind, mip, axis, w, tu0, tv0, tu1, tv1, shape) -> np.ndarray:
+    """Section `w` over tiles [tu0, tu1) x [tv0, tv1), as (rows=v, cols=u)."""
     u, v, wa = AXES[axis]
     lo = [0, 0, 0]
     hi = [0, 0, 0]
-    lo[u], hi[u] = tu * shape[0], (tu + 1) * shape[0]
-    lo[v], hi[v] = tv * shape[1], (tv + 1) * shape[1]
+    lo[u], hi[u] = tu0 * shape[0], tu1 * shape[0]
+    lo[v], hi[v] = tv0 * shape[1], tv1 * shape[1]
     lo[wa], hi[wa] = w, w + 1
-    path = cache.path("tiles", f"{kind}:{url}", mip, axis, w, f"{tu}_{tv}_{shape[0]}x{shape[1]}")
-    got = cache.load(path)
-    if got is not None:
-        return got["a"] if kind == "image" else (got["pal"], got["idx"])
     vol = _volume(url, kind, mip)
     arr = np.asarray(vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]])[..., 0]
     arr = np.squeeze(arr, axis=wa)                    # (u|v ordered by xyz)
     if u > v:
         arr = arr.T
-    arr = np.ascontiguousarray(arr.T)                 # rows = v, cols = u
+    return np.ascontiguousarray(arr.T)                # rows = v, cols = u
+
+
+def _pack(arr: np.ndarray, kind: str, path):
+    """A tile's stored form, written to the disk cache when that is on."""
     if kind == "image":
         if arr.dtype != np.uint8:
             arr = np.clip(arr, 0, 255).astype(np.uint8)
+        arr = np.ascontiguousarray(arr)
         cache.save(path, a=arr)
         return arr
     pal, inv = np.unique(arr, return_inverse=True)
@@ -104,6 +107,51 @@ def fetch_tile(url: str, kind: str, mip: int, axis: str, w: int, tu: int, tv: in
     pal = pal.astype(np.uint64)
     cache.save(path, compressed=True, pal=pal, idx=idx)
     return pal, idx
+
+
+def _cached(path, kind):
+    got = cache.load(path)
+    if got is None:
+        return None
+    return got["a"] if kind == "image" else (got["pal"], got["idx"])
+
+
+def fetch_tile(url: str, kind: str, mip: int, axis: str, w: int, tu: int, tv: int,
+               shape: tuple[int, int]):
+    """One tile: uint8 (rows=v, cols=u) for an image, (palette uint64,
+    index uint16|uint32) for a segmentation."""
+    path = _tile_path(url, kind, mip, axis, w, tu, tv, shape)
+    got = _cached(path, kind)
+    if got is not None:
+        return got
+    return _pack(_cutout(url, kind, mip, axis, w, tu, tv, tu + 1, tv + 1, shape), kind, path)
+
+
+def fetch_tiles(url: str, kind: str, mip: int, axis: str, w: int, tiles, shape: tuple[int, int]) -> list:
+    """Several tiles of one section, as `fetch_tile` each, from ONE cutout of
+    their bounding box: a view the viewer has never shown is one download
+    (its chunks in parallel) instead of a queue of tile-sized ones."""
+    tiles = [(int(tu), int(tv)) for tu, tv in tiles]
+    paths = [_tile_path(url, kind, mip, axis, w, tu, tv, shape) for tu, tv in tiles]
+    out = [_cached(p, kind) for p in paths]
+    need = [i for i, got in enumerate(out) if got is None]
+    if not need:
+        return out
+    tus, tvs = [tiles[i][0] for i in need], [tiles[i][1] for i in need]
+    box = (max(tus) - min(tus) + 1) * (max(tvs) - min(tvs) + 1)
+    # A new view is a full rectangle; a diagonal pan brings in an L (a row
+    # and a column), whose bounding box would download the view again.
+    rects = [need] if box <= 1.5 * len(need) else [[i for i in need if tiles[i][1] == tv] for tv in sorted(set(tvs))]
+    su, sv = shape
+    for rect in rects:
+        tu0, tv0 = min(tiles[i][0] for i in rect), min(tiles[i][1] for i in rect)
+        tu1, tv1 = max(tiles[i][0] for i in rect) + 1, max(tiles[i][1] for i in rect) + 1
+        big = _cutout(url, kind, mip, axis, w, tu0, tv0, tu1, tv1, shape)
+        for i in rect:
+            tu, tv = tiles[i]
+            part = big[(tv - tv0) * sv:(tv - tv0 + 1) * sv, (tu - tu0) * su:(tu - tu0 + 1) * su]
+            out[i] = _pack(part, kind, paths[i])
+    return out
 
 
 def warm_worker(url_kinds) -> bool:
@@ -135,6 +183,35 @@ def read_scales(url: str, kind: str) -> list[Scale]:
     return out
 
 
+class _Part:
+    """One tile of a batched fetch, with the Future methods TileCache uses."""
+
+    def __init__(self, batch, index: int, group: list):
+        self.batch = batch            # the pool's future: a list of tiles
+        self._index = index
+        self._group = group           # every part of the batch
+        self.dropped = False
+
+    def done(self) -> bool:
+        return self.batch.done()
+
+    def cancelled(self) -> bool:
+        return self.batch.cancelled()
+
+    def cancel(self) -> bool:
+        """Drop this tile if its download has not started (as a Future's
+        cancel); the download itself is cancelled once no tile of it is wanted."""
+        if self.batch.running() or self.batch.done():
+            return False
+        self.dropped = True
+        if all(p.dropped for p in self._group):
+            self.batch.cancel()
+        return True
+
+    def result(self):
+        return self.batch.result()[self._index]
+
+
 class TileCache:
     """Requested tiles in flight on the pool, landed tiles in a byte LRU.
 
@@ -148,6 +225,10 @@ class TileCache:
     is fetching. For the same reason an owner whose tiles did not fit under
     the cap is listed in `starved`, for the caller to ask again once a slot
     frees. `spare` keeps that many slots free (for fetches that can wait).
+
+    New tiles of one section go to the pool as ONE fetch (`fetch_tiles`), and
+    the cap counts fetches, not tiles: a jump to a place never shown costs a
+    download per layer, where a pan still fetches only the strip coming in.
     """
 
     def __init__(self, pool, layers: dict[str, tuple[str, str]], *,
@@ -182,8 +263,11 @@ class TileCache:
     def pending(self) -> int:
         return len(self._futs)
 
+    def _tasks(self) -> int:
+        return len({id(getattr(f, "batch", f)) for f in self._futs.values()})
+
     def has_room(self) -> bool:
-        return len(self._futs) < self._cap
+        return self._tasks() < self._cap
 
     def want(self, keys, owner=None, spare: int = 0) -> None:
         wanted = set(keys)
@@ -193,19 +277,37 @@ class TileCache:
             owners.discard(owner)
             if not owners and self._futs[k].cancel():
                 del self._futs[k], self._owners[k]
+        groups: dict = {}                         # (layer, mip, axis, section, shape) -> new keys, most important first
         for key in keys:
             if key in self._tiles:
                 continue
             if key in self._futs:
                 self._owners[key].add(owner)
                 continue
-            if len(self._futs) >= self._cap - spare:
-                self.starved.add(owner)
-                continue
             layer, mip, axis, w, tu, tv, shape = key
+            groups.setdefault((layer, mip, axis, w, shape), []).append(key)
+        tasks = self._tasks()
+        for (layer, mip, axis, w, shape), group in groups.items():
+            if tasks >= self._cap - spare:
+                self.starved.add(owner)
+                break
             url, kind = self._layers[layer]
-            self._futs[key] = self._pool.submit(fetch_tile, url, kind, mip, axis, w, tu, tv, shape)
-            self._owners[key] = {owner}
+            if len(group) == 1:
+                tu, tv = group[0][4], group[0][5]
+                self._futs[group[0]] = self._pool.submit(fetch_tile, url, kind, mip, axis, w, tu, tv, shape)
+            else:
+                batch = self._pool.submit(fetch_tiles, url, kind, mip, axis, w, [(k[4], k[5]) for k in group], shape)
+                parts: list = []
+                parts.extend(_Part(batch, i, parts) for i in range(len(group)))
+                for k, part in zip(group, parts):
+                    self._futs[k] = part
+            for k in group:
+                self._owners[k] = {owner}
+            tasks += 1
+
+    def waitables(self) -> list:
+        """The pool futures in flight (to sleep on)."""
+        return list({id(b): b for b in (getattr(f, "batch", f) for f in self._futs.values())}.values())
 
     def poll(self) -> list:
         """Move finished fetches into the cache; the keys that landed."""
