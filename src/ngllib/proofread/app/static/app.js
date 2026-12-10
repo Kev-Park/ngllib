@@ -476,10 +476,12 @@ function buildSidePanel() {
       list.append(el("div", { class: "seg" }, cb, col, id, el("button", { class: "rm", title: "Remove", onclick: () => cmd("remove_segment", { id: x.id }) }, "×")));
     }
     body.append(list);
-    // FlyWire's collapsed "Omni Segment Info": per-segment metadata that only
-    // Omni-exported sources carry; none is loaded here.
-    const omni = el("details", { class: "omni" }, el("summary", { class: "sec" }, "Omni Segment Info"),
-      el("div", { class: "hint" }, "No Omni segment metadata is loaded for this layer."));
+    // FlyWire's "Omni Segment Info" group fills only when a state's layer names
+    // an Omni export (its `segmentMetadata` JSON); FlyWire's datasets name none,
+    // so there, as here, the group is empty.
+    const omni = el("details", { class: "omni" },
+      el("summary", { class: "sec", title: "Filled only by an Omni segment-metadata export; this layer has none." },
+        "Omni Segment Info"));
     omni.open = omniOpen;
     omni.addEventListener("toggle", () => { omniOpen = omni.open; });
     body.append(omni);
