@@ -34,6 +34,15 @@ def main():
     ap.add_argument("--width", type=int, default=1600)
     ap.add_argument("--height", type=int, default=950)
     args = ap.parse_args()
+    # Dataset-specific fixtures: a segment id to add by hand, and two points
+    # (voxels) near the start view for the CSV import.
+    if args.dataset == "demo":
+        from ngllib.proofread import demo
+        known = str(demo.root_id(5))
+        csv_pts = ((300, 280, 12), (310, 270, 13))
+    else:
+        known = "720575940621039145"
+        csv_pts = ((174300, 68300, 3862), (174400, 68200, 3863))
     os.makedirs(args.out, exist_ok=True)
 
     from playwright.sync_api import sync_playwright
@@ -567,16 +576,16 @@ def main():
             check("Ctrl+click on a layer tab opens its controls", ok)
             page.locator("#sp-tabs span", has_text="Rendering").click()
             seg_input = page.locator('input[placeholder="Enter segment IDs"]')
-            seg_input.fill("720575940621039145")
+            seg_input.fill(known)
             seg_input.press("Enter")
-            ok = wait(lambda: "720575940621039145" in [s["id"] for s in ui()["segments"]], 5)
+            ok = wait(lambda: known in [s["id"] for s in ui()["segments"]], 5)
             check("segment IDs can be added from the list", bool(ok))
-            row = page.locator(".seg", has_text="720575940621039145")
+            row = page.locator(".seg", has_text=known)
             row.locator('input[type="checkbox"]').uncheck()
-            ok = wait(lambda: any(s["id"] == "720575940621039145" and not s["visible"] for s in ui()["segments"]), 5)
+            ok = wait(lambda: any(s["id"] == known and not s["visible"] for s in ui()["segments"]), 5)
             check("segment checkbox hides it", bool(ok))
             row.locator("button.rm").click()
-            ok = wait(lambda: "720575940621039145" not in [s["id"] for s in ui()["segments"]], 5)
+            ok = wait(lambda: known not in [s["id"] for s in ui()["segments"]], 5)
             check("segment x removes it", bool(ok))
             op = page.locator('.row:has-text("Opacity (on)") input[type="range"]')
             op.fill("0.8")
@@ -635,11 +644,11 @@ def main():
             wait(lambda: ui()["settings"]["annotation"]["selectSegmentsOnImport"], 5)
             csv = os.path.join(args.out, "import.csv")
             with open(csv, "w", encoding="utf-8") as f:
-                f.write("x,y,z,segments,tags\n174300,68300,3862,720575940621039145,soma\n"
-                        "174400,68200,3863,,glia check\n")
+                f.write("x,y,z,segments,tags\n%d,%d,%d,%s,soma\n" % (*csv_pts[0], known)
+                        + "%d,%d,%d,,glia check\n" % csv_pts[1])
             page.locator('#sp-body input[type="file"]').set_input_files(csv)
             ok = wait(lambda: len(ui().get("annotations", [])) == 2
-                      and "720575940621039145" in [s["id"] for s in ui()["segments"] if s["visible"]], 10)
+                      and known in [s["id"] for s in ui()["segments"] if s["visible"]], 10)
             check("CSV import adds the points and selects their segments", bool(ok),
                   anns=ui().get("annotations"))
             check("CSV import reads tags", [a.get("tags") for a in ui()["annotations"]] == [["soma"], ["glia", "check"]],
@@ -655,13 +664,13 @@ def main():
             shown = [s["id"] for s in ui()["segments"] if s["visible"]]
             page.keyboard.press("BracketRight")
             ok = wait(lambda: ui().get("selected_annotation") == 0
-                      and [s["id"] for s in ui()["segments"] if s["visible"]] == ["720575940621039145"]
-                      and abs(ui()["position"][0] - 174300) < 1, 5)
+                      and [s["id"] for s in ui()["segments"] if s["visible"]] == [known]
+                      and abs(ui()["position"][0] - csv_pts[0][0]) < 1, 5)
             check("']' jumps to the first annotation and shows only its segments", bool(ok),
                   sel=ui().get("selected_annotation"), pos=ui().get("position"),
                   segs=[s["id"] for s in ui()["segments"] if s["visible"]])
             page.keyboard.press("BracketRight")
-            ok = wait(lambda: ui().get("selected_annotation") == 1 and abs(ui()["position"][0] - 174400) < 1, 5)
+            ok = wait(lambda: ui().get("selected_annotation") == 1 and abs(ui()["position"][0] - csv_pts[1][0]) < 1, 5)
             page.keyboard.press("BracketLeft")
             ok = ok and wait(lambda: ui().get("selected_annotation") == 0, 5)
             check("'[' / ']' step through the annotations", bool(ok), sel=ui().get("selected_annotation"))
@@ -675,8 +684,8 @@ def main():
                   text=page.locator("#sp-body").inner_text()[:200])
             # Rendering tab: ignore segment interactions, slice resolution
             page.locator("#sp-tabs span", has_text="Rendering").click()
-            page.locator('#sp-body .seg', has_text="720575940621039145").locator("button.rm").click()
-            restore = [x for x in shown if x != "720575940621039145"]
+            page.locator('#sp-body .seg', has_text=known).locator("button.rm").click()
+            restore = [x for x in shown if x != known]
             if restore:                     # the bracket jump replaced the selection
                 page.locator('input[placeholder="Enter segment IDs"]').fill(" ".join(restore))
                 page.locator('input[placeholder="Enter segment IDs"]').press("Enter")
