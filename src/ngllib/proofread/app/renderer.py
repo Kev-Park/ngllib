@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import time
 from typing import Any
 
@@ -52,7 +53,7 @@ class ViewerRenderer:
                  image_size: tuple[int, int] | None = None, left_pane: bool = False,
                  right_pane: bool = True, dataset: str = "public", wait: bool = True,
                  step_timeout: float = 15.0, reset_timeout: float = 60.0,
-                 coarse_meshes: bool = True, fetch_workers: int = 2):
+                 coarse_meshes: bool = True, fetch_workers: int = 2, tile_budget_mb: int = 128):
         self.layout = PaneLayout(window_size=window_size, capture_scale=capture_scale,
                                  image_size=image_size, left_pane=left_pane, right_pane=right_pane)
         if dataset not in DATASETS:
@@ -66,6 +67,7 @@ class ViewerRenderer:
         self.reset_timeout = float(reset_timeout)
         self._coarse = coarse_meshes
         self._fetch_workers = int(fetch_workers)
+        self._tile_budget_mb = int(tile_budget_mb)
         self.events = EventLog(path_template="")     # replaced by the environment
         self.hv: HeadlessViewer | None = None
         self._after_reset = False
@@ -75,6 +77,7 @@ class ViewerRenderer:
         self.wait_by_kind: dict[str, float] = {}     # seconds until each kind of data was last pending
         self.observations = 0
         self.incomplete = 0                          # observations drawn while something was still loading
+        self.incomplete_kinds: dict[str, int] = {}   # ... by what was loading
 
     # ------------------------------------------------------------------ geometry
 
@@ -108,10 +111,17 @@ class ViewerRenderer:
         if self.hv is not None:
             return
         settings = {"segmentation": {"meshResolution": "coarse"}} if self._coarse else {}
+        # Memory is per ENVIRONMENT here, and a node runs dozens: a person's
+        # viewer keeps 1 GB of tiles and, in each fetch worker, 256 MB of
+        # chunks per resolution level per layer -- 32 environments of that
+        # passed 300 GB in 18 minutes of training. The workers read the chunk
+        # budget from the environment variable when they start.
+        os.environ.setdefault("NGL_APP_CHUNK_LRU_MB", "16")
         try:
             self.hv = HeadlessViewer(self.dataset_key, panes={"xy": self._pane_css, "3d": self._pane_css},
                                      scale=self.layout.capture_scale, layout="xy-3d",
-                                     state={"settings": settings}, fetch_workers=self._fetch_workers)
+                                     state={"settings": settings}, fetch_workers=self._fetch_workers,
+                                     tile_budget_mb=self._tile_budget_mb)
         except Exception as e:  # noqa: BLE001 - one error type for the environment
             raise RendererError(f"viewer engine failed to start: {type(e).__name__}: {e}") from e
         v = self.hv.viewer
@@ -179,11 +189,16 @@ class ViewerRenderer:
         self._after_reset = False
         panes = hv.render()
         self.observations += 1
-        self.incomplete += hv.loading()
+        pend = [k for k, on in hv.pending().items() if on]
+        self.incomplete += bool(pend)
+        for k in pend:
+            self.incomplete_kinds[k] = self.incomplete_kinds.get(k, 0) + 1
         if self.observations % 2000 == 0:
-            logger.info("viewer backend: %d observations, %.1f%% drawn while still loading, %.0f ms mean wait, %d timeouts",
-                        self.observations, 100 * self.incomplete / self.observations,
-                        1000 * self.wait_seconds / self.observations, self.timeouts)
+            n = self.observations
+            logger.info("viewer backend: %d observations, %.1f%% drawn while still loading (%s), %.0f ms mean wait, %d timeouts",
+                        n, 100 * self.incomplete / n,
+                        ", ".join(f"{k} {100 * c / n:.0f}%" for k, c in sorted(self.incomplete_kinds.items())),
+                        1000 * self.wait_seconds / n, self.timeouts)
         state = S.coerce({k: copy.deepcopy(hv.viewer.state[k]) for k in VIEW_KEYS if k in hv.viewer.state})
         return state, self._frame(panes)
 

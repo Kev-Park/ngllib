@@ -306,7 +306,7 @@ class Viewer:
     def __init__(self, dataset: str = "public", edits: str = "local", *,
                  state: dict[str, Any] | None = None, record: str | None = None,
                  record_frames: str | None = None, fetch_workers: int | None = None,
-                 jpeg_quality: int = 90, edits_backend=None):
+                 jpeg_quality: int = 90, edits_backend=None, tile_budget_mb: int = 1024):
         if dataset not in DATASETS:
             raise ValueError(f"dataset must be one of {sorted(DATASETS)}")
         self.dataset_key = dataset
@@ -318,6 +318,7 @@ class Viewer:
         cpus = os.cpu_count() or 4
         self._fetch_workers = fetch_workers or max(2, min(6, cpus // 2))
         self.jpeg_quality = int(jpeg_quality)
+        self._tile_budget = int(tile_budget_mb) << 20
         self.sink: Callable[[str, Any], None] | None = None
         self._inbox: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
@@ -375,7 +376,7 @@ class Viewer:
         self._tile_pool = ProcessPoolExecutor(self._fetch_workers, mp_context=ctx)
         self.tiles = TileCache(self._tile_pool, {"image": (spec["em"], "image"),
                                                  "segmentation": (spec["seg"], "segmentation")},
-                               max_inflight=3 * self._fetch_workers)
+                               max_inflight=3 * self._fetch_workers, budget_bytes=self._tile_budget)
         self._mesh_pool = ProcessPoolExecutor(2, mp_context=ctx)
         for _ in range(2):
             self._mesh_pool.submit(worker_mesh_warm, self.source)
