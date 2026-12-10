@@ -1,9 +1,11 @@
 # The proofreading viewer on the machines proofreaders use: Linux (Mesa
 # software GL, as on a laptop without a GPU driver), Windows and macOS.
 # Unit tests, an offscreen GL smoke test, an app smoke test (server, page,
-# WebSocket, engine startup) and the full end-to-end browser test on the
-# offline demo dataset. No CAVE token here: FlyWire data is tested on the
-# cluster (scripts/e2e_viewer.slurm).
+# WebSocket, engine startup) and the full end-to-end browser test, on the
+# offline demo dataset and, when the CAVE_TOKEN secret is set, on FlyWire's
+# public data and Sandbox (edits stay local: the e2e never passes
+# --edits remote). The repository is public, so the FlyWire run uploads only
+# its screenshots, never the session recording.
 name: viewer-portability
 
 on:
@@ -19,7 +21,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      HAS_CAVE_TOKEN: ${{ secrets.CAVE_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,4 +59,19 @@ jobs:
         with:
           name: e2e-${{ matrix.os }}
           path: e2e_out
+          if-no-files-found: ignore
+      - name: CAVE token
+        if: always() && env.HAS_CAVE_TOKEN == 'true'
+        env:
+          CAVE_TOKEN: ${{ secrets.CAVE_TOKEN }}
+        run: python -c "import json, os, pathlib; d = pathlib.Path.home() / '.cloudvolume' / 'secrets'; d.mkdir(parents=True, exist_ok=True); (d / 'cave-secret.json').write_text(json.dumps({'token': os.environ['CAVE_TOKEN']}))"
+      - name: End-to-end on FlyWire (public data, then the Sandbox)
+        if: always() && env.HAS_CAVE_TOKEN == 'true'
+        run: python scripts/e2e_viewer.py --out e2e_flywire --dataset public
+      - name: Keep the FlyWire e2e screenshots
+        if: always() && env.HAS_CAVE_TOKEN == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-flywire-${{ matrix.os }}
+          path: e2e_flywire/*.png
           if-no-files-found: ignore
