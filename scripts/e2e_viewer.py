@@ -714,8 +714,18 @@ def main():
             # keys and menu
             page.mouse.move(cx, cy)
             page.keyboard.press("Control+m")
-            ok = wait(lambda: "two-point merge" in status(), 5)
+            ok = wait(lambda: "only support 2-point-merge" in status(), 5)
             check("Ctrl+M explains graph layers merge two points", bool(ok), status=status())
+            page.keyboard.press("Shift+B")
+            ok = wait(lambda: ui()["settings"]["showDefaultAnnotations"] is True, 5)
+            settle("xy")
+            page.keyboard.press("Shift+B")
+            ok = ok and wait(lambda: ui()["settings"]["showDefaultAnnotations"] is False, 5)
+            check("Shift+B toggles the default annotations (volume bounds)", bool(ok))
+            deleted = ui().get("deleted") or []
+            page.keyboard.press("n")
+            ok = wait(lambda: deleted or "re-added" in page.locator("#toast").inner_text(), 5)
+            check("'n' opens add layer", bool(ok), toast=page.locator("#toast").inner_text()[:80])
             page.keyboard.press("Backslash")
             check("'\\' shows statistics", page.locator("#stats:not(.hidden)").count() == 1
                   and "tiles loading" in page.locator("#stats").inner_text())

@@ -85,6 +85,7 @@ LAYOUTS = ("xy-3d", "4panel", "xy", "3d")
 PANES = {"xy-3d": ("xy", "3d"), "4panel": ("xy", "xz", "3d", "yz"),
          "xy": ("xy",), "3d": ("3d",), "xz": ("xz",), "yz": ("yz",)}
 AXIS_RGB = ((255, 0, 0), (0, 255, 0), (0, 0, 255))     # x, y, z lines (NG colours)
+BOUNDS_RGB = (255, 255, 0)                                  # default annotations (volume bounds)
 IDENTITY = [0.0, 0.0, 0.0, 1.0]
 CLICK_SLOP_PX = 4
 
@@ -103,7 +104,7 @@ def default_settings() -> dict[str, Any]:
         "annotation": {"fillOpacity": 0.0, "color": "#ffff00", "selectSegmentsOnImport": False,
                        "bracketShowsSegmentation": False, "selectionShowsSegmentation": False},
         "showSlices": True, "showAxisLines": True, "showScaleBar": True, "orthographic": False,
-        "lightBackground": False,
+        "lightBackground": False, "showDefaultAnnotations": False,
     }
 
 
@@ -517,6 +518,14 @@ class Viewer:
 
     def pos_nm(self) -> np.ndarray:
         return np.asarray(self.state["position"], dtype=np.float64) * self.voxel_nm
+
+    def _bounds_nm(self):
+        """(lo, hi) nm of the segmentation volume, or None."""
+        s = (self.scales.get("segmentation") or [None])[0]
+        if s is None:
+            return None
+        res = np.asarray(s.resolution, dtype=np.float64)
+        return np.asarray(s.lo) * res, np.asarray(s.hi) * res
 
     def set_pos_nm(self, nm) -> None:
         self.state["position"] = [float(v) for v in np.asarray(nm, dtype=np.float64) / self.voxel_nm]
@@ -1009,7 +1018,7 @@ class Viewer:
             self._command("clear_segments", {})
         elif ctrl and k == "m" and not shift:
             # FlyWire's graph layer refuses merge-selected (Ctrl+M).
-            self._set_status("Graph-based segmentation only supports two-point merge (m).")
+            self._set_status("Graph-enabled segmentation layers only support 2-point-merge.")
         elif ctrl and k in ("=", "+"):
             self._zoom(pane, -1)
         elif ctrl and k in ("-", "_"):
@@ -1058,7 +1067,7 @@ class Viewer:
         elif k == "a":
             self._command("toggle", {"key": "showAxisLines"})
         elif k == "b":
-            self._command("toggle", {"key": "showScaleBar"})
+            self._command("toggle", {"key": "showDefaultAnnotations" if shift else "showScaleBar"})
         elif k == "l":
             self._command("recolor", {})
         elif k == "i":
@@ -1180,7 +1189,8 @@ class Viewer:
                 st["layout"] = a["layout"]
         elif name == "toggle":
             key = a.get("key")
-            if key in ("showSlices", "showAxisLines", "showScaleBar", "orthographic", "lightBackground"):
+            if key in ("showSlices", "showAxisLines", "showScaleBar", "orthographic", "lightBackground",
+                       "showDefaultAnnotations"):
                 st["settings"][key] = not st["settings"].get(key)
         elif name == "layer_visible":
             layer = a.get("layer")
@@ -1923,6 +1933,20 @@ class Viewer:
             q = to_px(p)
             if q is not None:
                 dr.ellipse([q[0] - r, q[1] - r, q[0] + r, q[1] + r], fill=col, outline=outline)
+        bounds = self._bounds_nm() if self.state["settings"].get("showDefaultAnnotations") else None
+        if bounds is not None and not self.oblique():
+            # Neuroglancer's default annotation: the volume's bounding box,
+            # here its outline where this section cuts it.
+            lo, hi = bounds
+            pos = self.pos_nm()
+            if lo[w] <= pos[w] <= hi[w]:
+                corners = []
+                for cu, cv in ((lo[u], lo[v]), (hi[u], lo[v]), (hi[u], hi[v]), (lo[u], hi[v]), (lo[u], lo[v])):
+                    p = pos.copy()
+                    p[u], p[v] = cu, cv
+                    corners.append(to_px(p))
+                if all(c is not None for c in corners):
+                    dr.line(corners, fill=BOUNDS_RGB, width=1)
         anns = self.state.get("annotations", [])
         if anns:
             # Point annotations: a ring in the layer colour, filled at the
@@ -2009,10 +2033,19 @@ class Viewer:
         markers = [(p.position_nm, (1, 0.15, 0.15, 1)) for p in s.multicut.groups[0]]
         markers += [(p.position_nm, (0.25, 0.35, 1, 1)) for p in s.multicut.groups[1]]
         markers += [(p.position_nm, (*(c / 255 for c in self._path_rgb()), 1)) for p in s.path_points]
-        markers += [(np.asarray(a["point"]) * self.voxel_nm, (1, 1, 0, 1))
+        acol = (*(c / 255 for c in _hex_rgb(cfg["annotation"].get("color") or "#ffff00")), 1)
+        markers += [(np.asarray(a["point"]) * self.voxel_nm, acol)
                     for a in self.state.get("annotations", [])]
         pc = self._path_rgb()
         lines = [(s.path, (*(c / 255 for c in pc), 1))] if s.path is not None else []
+        bounds = self._bounds_nm() if cfg.get("showDefaultAnnotations") else None
+        if bounds is not None:
+            lo, hi = bounds
+            c = [np.where([i & 1, i & 2, i & 4], hi, lo) for i in range(8)]
+            bcol = (*(x / 255 for x in BOUNDS_RGB), 1)
+            for a, b in ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7),
+                         (0, 4), (1, 5), (2, 6), (3, 7)):
+                lines.append((np.stack([c[a], c[b]]), bcol))
         self.gl.background = (1.0, 1.0, 1.0) if cfg.get("lightBackground") else (0.0, 0.0, 0.0)
         return self.gl.render(ids, self.pos_nm(), self.state["projectionOrientation"],
                               float(self.state["projectionScale"]) * self.canonical_nm, colors,

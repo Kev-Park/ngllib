@@ -225,6 +225,7 @@ document.addEventListener("keydown", (e) => {
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   if (!ctrl && k === "h") { showHelp(); e.preventDefault(); return; }
+  if (!ctrl && !e.shiftKey && k === "n") { $("add-layer").click(); e.preventDefault(); return; }   // add layer
   if (ctrl && e.shiftKey && k === "j") { showJSON(); e.preventDefault(); return; }
   if (ctrl && !e.shiftKey && /^Digit[1-9]$/.test(e.code)) {          // Ctrl+1-9: that layer's controls
     const L = ui && ui.layers.filter((x) => !ui.deleted.includes(x.key))[+e.code.slice(5) - 1];
@@ -617,6 +618,16 @@ function renderAnnotationsTab(body) {
     body.append(el("div", { class: "row" }, el("label", {}, `Annotation ${idx + 1} tags`), ti));
   }
   const list = el("div");
+  // Neuroglancer's default annotation: the volume's bounds (Shift+B draws it).
+  const src = (ui.sources || {}).segmentation;
+  if (src && !annTag) {
+    const lo = src.lo.map((v, d) => Math.round(v * src.resolution[d] / ui.voxel[d]));
+    const hi = src.hi.map((v, d) => Math.round(v * src.resolution[d] / ui.voxel[d]));
+    const row = el("div", { class: "ann bounds", title: "Click to move to its centre; Shift+B shows it" },
+      el("span", {}, "▢"), el("span", {}, `(${lo.join(", ")})–(${hi.join(", ")})`), el("span", { class: "dim" }, "Data Bounds"));
+    row.addEventListener("click", () => cmd("set_position", { position: lo.map((v, d) => (v + hi[d]) / 2) }));
+    list.append(row);
+  }
   anns.forEach((a, i) => {
     if (annTag && !(a.tags || []).includes(annTag)) return;
     const row = el("div", { class: "ann" + (i === ui.selected_annotation ? " sel" : ""), title: "Click to select and move here" },
@@ -650,7 +661,7 @@ $("dialog-backdrop").addEventListener("pointerdown", (e) => { if (e.target === $
 
 const KEYS = [
   ["Global", [["Ctrl+Z / Ctrl+Shift+Z", "Undo / redo (viewer state)"], ["l", "Recolor segments"], ["Ctrl+Shift+X", "Clear segments"],
-    ["s", "Toggle slices in 3D"], ["b", "Toggle scale bar"], ["a", "Toggle axis lines"], ["o", "Toggle orthographic 3D projection"],
+    ["s", "Toggle slices in 3D"], ["b", "Toggle scale bar"], ["Shift+B", "Toggle default annotations (volume bounds)"], ["n", "Add layer"], ["a", "Toggle axis lines"], ["o", "Toggle orthographic 3D projection"],
     ["1 – 9", "Toggle layer visibility"], ["Ctrl+1 – 9", "Layer controls"],
     ["h", "Help"], ["Space / Shift+Space", "Cycle layout"], ["g", "Switch multicut group"], ["i / u", "Segmentation opacity − / +"],
     ["x", "Dismiss status message"], ["Ctrl+Shift+J / Ctrl+Shift+R", "Show JSON state"],
