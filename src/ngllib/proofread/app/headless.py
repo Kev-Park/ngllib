@@ -17,6 +17,7 @@ them arrive; `settle()` waits until the view is complete.
 
 from __future__ import annotations
 
+import logging
 import time
 from concurrent.futures import FIRST_COMPLETED
 from concurrent.futures import wait as wait_any
@@ -28,6 +29,9 @@ from ..session import ProofreadingSession
 from .viewer import Viewer
 
 
+logger = logging.getLogger(__name__)
+
+
 class HeadlessViewer:
     def __init__(self, dataset: str = "public", *, panes: dict[str, tuple[int, int]] | None = None,
                  scale: float = 1.0, layout: str = "xy-3d", state: dict[str, Any] | None = None, **kwargs):
@@ -35,15 +39,24 @@ class HeadlessViewer:
         v._setup()
         self._frames: dict[str, np.ndarray] = {}
         self.ahead_ready = True
+        self.errors = 0
         self._last_ahead = 0.0
         self.seconds = {"handle": 0.0, "poll": 0.0, "slices": 0.0, "3d": 0.0}
         panes = panes or {n: (640, 640) for n in v.layout_panes}
         self.send({"t": "resize", "panes": {n: list(wh) for n, wh in panes.items()}, "scale": scale})
 
     def send(self, *msgs: dict[str, Any]) -> None:
+        """Apply the client's messages. One that fails (a data server's 502
+        under a click) is dropped with the error in the status line, exactly
+        as the interactive engine treats it; `errors` counts them."""
         t0 = time.perf_counter()
         for m in msgs:
-            self.viewer._handle(m)
+            try:
+                self.viewer._handle(m)
+            except Exception as e:  # noqa: BLE001 - one bad message must not end the episode
+                self.errors += 1
+                logger.warning("message %s failed: %s: %s", m.get("t"), type(e).__name__, e)
+                self.viewer._set_status(f"Error: {type(e).__name__}: {e}")
         self.seconds["handle"] += time.perf_counter() - t0
 
     def reset(self, state: dict[str, Any]) -> None:
