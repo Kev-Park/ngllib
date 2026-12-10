@@ -168,8 +168,132 @@ function mods(e) { return { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey, alt
 // flushes the pending move first, so the engine sees input in order.
 function flushMove() { if (pendingMove) { const m = pendingMove; pendingMove = null; send(m); } }
 
+// Touch: Neuroglancer's touch bindings (FlyWire keeps them), sent as the
+// mouse / wheel / key messages they stand for. One finger: hold = move to
+// the point, double tap = select, drag = z (slices) or rotate (3D). Two
+// fingers: drag = translate, pinch = zoom, twist = rotate in plane, three
+// two-finger taps = snap.
+let lastTouch = 0;
+function attachTouch(name, canvas, pos) {
+  const pts = new Map();               // pointerId -> {x, y}
+  let g = null;                        // the gesture in progress
+  let taps = [];                       // recent one-finger taps (t, x, y)
+  let twoTaps = [];                    // recent two-finger taps (t)
+  const is3d = name === "3d";
+  const centroid = () => { const a = [...pts.values()]; return { x: (a[0].x + a[1].x) / 2, y: (a[0].y + a[1].y) / 2 }; };
+  const spread = () => { const [a, b] = [...pts.values()]; return Math.hypot(b.x - a.x, b.y - a.y); };
+  const angle = () => { const [a, b] = [...pts.values()]; return Math.atan2(b.y - a.y, b.x - a.x); };
+  const none = { ctrl: false, shift: false, alt: false };
+  const endDrag = () => { if (g && g.dragging) { send({ t: "up", pane: name, button: 0, buttons: 0, ...g.last, ...g.mods }); g.dragging = false; } };
+  const startDrag = (q, m) => { g.dragging = true; g.mods = m; g.last = q; send({ t: "down", pane: name, button: 0, buttons: 1, ...q, ...m }); };
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "touch") return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    flushMove();
+    canvas.setPointerCapture(e.pointerId);
+    hoverPane = name;
+    lastTouch = performance.now();
+    pts.set(e.pointerId, pos(e));
+    if (pts.size === 1) {
+      const q = pos(e);
+      send({ t: "move", pane: name, buttons: 0, ...q, ...none });
+      g = { n: 1, start: q, moved: false, t0: performance.now(), acc: 0 };
+      g.hold = setTimeout(() => {          // touchhold1: move to the point
+        if (g && g.n === 1 && !g.moved) {
+          g.held = true;
+          send({ t: "down", pane: name, button: 2, buttons: 2, ...q, ...none });
+          send({ t: "up", pane: name, button: 2, buttons: 0, ...q, ...none });
+        }
+      }, 500);
+    } else if (pts.size === 2) {
+      if (g) { clearTimeout(g.hold); endDrag(); }
+      g = { n: 2, c0: centroid(), d0: spread(), a0: angle(), moved: false, t0: performance.now(), zoomAcc: 0, rotAcc: 0 };
+    }
+  }, { capture: true });
+  canvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "touch" || !pts.has(e.pointerId)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    pts.set(e.pointerId, pos(e));
+    if (!g) return;
+    if (g.n === 1 && pts.size === 1) {
+      const q = pos(e);
+      if (!g.moved && Math.hypot(q.x - g.start.x, q.y - g.start.y) < 8) return;
+      if (!g.moved) { g.moved = true; clearTimeout(g.hold); if (is3d) startDrag(g.start, none); }
+      if (is3d) {                         // touchtranslate1 in 3D: rotate
+        g.last = q;
+        send({ t: "move", pane: name, buttons: 1, ...q, ...none });
+      } else {                            // touchtranslate1 in a slice: z
+        const dy = q.y - (g.lastY ?? g.start.y);
+        g.lastY = q.y;
+        g.acc += dy;
+        while (Math.abs(g.acc) >= 12) {
+          const s = Math.sign(g.acc);
+          g.acc -= s * 12;
+          send({ t: "wheel", pane: name, dy: s, ...q, ...none });
+        }
+      }
+    } else if (g.n === 2 && pts.size === 2) {
+      const c = centroid(), d = spread(), a = angle();
+      if (!g.moved && Math.hypot(c.x - g.c0.x, c.y - g.c0.y) < 8 && Math.abs(d - g.d0) < 8 && Math.abs(a - g.a0) < 0.05) return;
+      if (!g.moved) { g.moved = true; startDrag(g.c0, { ctrl: false, shift: is3d, alt: false }); }
+      g.last = c;                         // touchtranslate2: translate
+      send({ t: "move", pane: name, buttons: 1, ...c, ...g.mods });
+      g.zoomAcc += Math.log(d / Math.max(1, g.dPrev ?? g.d0));   // touchpinch: zoom
+      g.dPrev = d;
+      while (Math.abs(g.zoomAcc) >= 0.1) {
+        const s = Math.sign(g.zoomAcc);
+        g.zoomAcc -= s * 0.1;
+        send({ t: "wheel", pane: name, dy: -s, ...c, ctrl: !is3d, shift: false, alt: false });
+      }
+      let da = a - (g.aPrev ?? g.a0);     // touchrotate: rotate in plane, 5 degree steps (r / e)
+      if (da > Math.PI) da -= 2 * Math.PI;
+      if (da < -Math.PI) da += 2 * Math.PI;
+      g.aPrev = a;
+      g.rotAcc += da;
+      const step = Math.PI / 36;
+      while (Math.abs(g.rotAcc) >= step) {
+        const s = Math.sign(g.rotAcc);
+        g.rotAcc -= s * step;
+        send({ t: "key", key: s > 0 ? "e" : "r", code: s > 0 ? "KeyE" : "KeyR", ...none });
+      }
+    }
+  }, { capture: true });
+  const lift = (e) => {
+    if (e.pointerType !== "touch" || !pts.has(e.pointerId)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    lastTouch = performance.now();
+    const q = pos(e);
+    pts.delete(e.pointerId);
+    if (!g) return;
+    const now = performance.now();
+    if (g.n === 1) {
+      clearTimeout(g.hold);
+      endDrag();
+      if (!g.moved && !g.held && now - g.t0 < 300) {        // a tap
+        taps = taps.filter((t) => now - t.t < 350 && Math.hypot(t.x - q.x, t.y - q.y) < 25);
+        if (taps.length) { taps = []; send({ t: "dblclick", pane: name, ...q, ...none }); }   // touchtap1x2: select
+        else taps.push({ t: now, x: q.x, y: q.y });
+      }
+      g = null;
+    } else if (g.n === 2) {
+      endDrag();
+      if (!g.moved && now - g.t0 < 300 && pts.size === 1) {
+        twoTaps = twoTaps.filter((t) => now - t < 700);
+        twoTaps.push(now);
+        if (twoTaps.length >= 3) { twoTaps = []; send({ t: "key", key: "z", code: "KeyZ", ...none }); }   // touchtap2x3: snap
+      }
+      g = pts.size ? { n: 0 } : null;   // the remaining finger starts nothing
+    } else if (!pts.size) {
+      g = null;
+    }
+  };
+  canvas.addEventListener("pointerup", lift, { capture: true });
+  canvas.addEventListener("pointercancel", lift, { capture: true });
+}
+
 function attachInput(name, canvas) {
   const pos = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  attachTouch(name, canvas, pos);
   canvas.addEventListener("pointerdown", (e) => {
     flushMove();
     canvas.setPointerCapture(e.pointerId);
@@ -203,7 +327,11 @@ function attachInput(name, canvas) {
     if (first) requestAnimationFrame(flushMove);
   });
   canvas.addEventListener("pointerleave", () => { flushMove(); send({ t: "leave", pane: name }); });
-  canvas.addEventListener("dblclick", (e) => { flushMove(); send({ t: "dblclick", pane: name, ...pos(e), ...mods(e) }); e.preventDefault(); });
+  canvas.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    if (performance.now() - lastTouch < 800) return;     // a touch double tap already selected
+    flushMove(); send({ t: "dblclick", pane: name, ...pos(e), ...mods(e) });
+  });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
@@ -676,6 +804,8 @@ const KEYS = [
     ["Ctrl+Shift+click", "Refresh mesh"], ["Esc", "Cancel tool"]]],
   ["Slice view", [["Drag", "Translate"], ["Shift+drag", "Rotate"]]],
   ["Perspective view", [["Drag", "Rotate"], ["Shift+drag", "Translate"]]],
+  ["Touch", [["Hold", "Move to the touched point"], ["Double tap", "Select / deselect segment"], ["One-finger drag", "z (slices) / rotate (3D)"],
+    ["Two-finger drag", "Translate"], ["Pinch", "Zoom"], ["Two-finger twist", "Rotate in plane"], ["Three two-finger taps", "Snap"]]],
 ];
 
 // Statistics (\): loading and render timings, as Neuroglancer's statistics panel.

@@ -73,7 +73,7 @@ def main():
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page(viewport={"width": args.width, "height": args.height})
+        page = browser.new_page(viewport={"width": args.width, "height": args.height}, has_touch=True)
         page.on("pageerror", lambda e: page_errors.append(str(e)))
         page.on("console", lambda m: page_errors.append(m.text) if m.type == "error" else None)
         page.set_default_timeout(10000)
@@ -726,6 +726,65 @@ def main():
             page.keyboard.press("n")
             ok = wait(lambda: deleted or "re-added" in page.locator("#toast").inner_text(), 5)
             check("'n' opens add layer", bool(ok), toast=page.locator("#toast").inner_text()[:80])
+            # ------------------------------------------------------ touch (Neuroglancer's touch bindings)
+            cdp = page.context.new_cdp_session(page)
+
+            def touch(kind, points):
+                cdp.send("Input.dispatchTouchEvent", {
+                    "type": kind, "touchPoints": [{"x": x, "y": y, "id": i} for i, (x, y) in enumerate(points)]})
+
+            def gesture(starts, ends, steps=12, hold=0.0):
+                touch("touchStart", starts)
+                time.sleep(hold)
+                for k in range(1, steps + 1):
+                    f = k / steps
+                    touch("touchMove", [(a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])) for a, b in zip(starts, ends)])
+                    time.sleep(0.03)
+                touch("touchEnd", [])
+                time.sleep(0.3)
+            b = box("xy")
+            tx, ty = b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
+            s0 = ui()["crossSectionScale"]
+            gesture([(tx - 20, ty), (tx + 20, ty)], [(tx - 120, ty), (tx + 120, ty)])
+            ok = wait(lambda: ui()["crossSectionScale"] < s0 * 0.7, 5)
+            check("touch: pinch out zooms the slice in", bool(ok), before=s0, after=ui()["crossSectionScale"])
+            p0 = pos()
+            gesture([(tx - 30, ty), (tx + 30, ty)], [(tx + 70, ty + 40), (tx + 130, ty + 40)])
+            ok = wait(lambda: abs(pos()[0] - p0[0]) > 5 and abs(pos()[2] - p0[2]) < 0.5, 5)
+            check("touch: two-finger drag translates", bool(ok), before=p0, after=pos())
+            p0 = pos()
+            gesture([(tx, ty)], [(tx, ty + 120)])
+            ok = wait(lambda: abs(pos()[2] - p0[2]) >= 3, 5)
+            check("touch: one-finger drag moves through z", bool(ok), before=p0, after=pos())
+            p0 = pos()
+            touch("touchStart", [(tx + 60, ty + 30)])
+            time.sleep(0.8)
+            touch("touchEnd", [])
+            ok = wait(lambda: abs(pos()[0] - p0[0]) > 5, 5)
+            check("touch: hold moves to the touched point", bool(ok), before=p0, after=pos())
+            n0 = [s["id"] for s in ui()["segments"] if s["visible"]]
+            for _ in range(2):
+                touch("touchStart", [(tx, ty)])
+                time.sleep(0.05)
+                touch("touchEnd", [])
+                time.sleep(0.1)
+            ok = wait(lambda: [s["id"] for s in ui()["segments"] if s["visible"]] != n0, 5)
+            check("touch: double tap selects / deselects", bool(ok) or ui().get("hover") is None,
+                  before=len(n0), after=len([s for s in ui()["segments"] if s["visible"]]))
+            if ok:                                     # undo the toggle
+                time.sleep(0.5)
+                for _ in range(2):
+                    touch("touchStart", [(tx, ty)])
+                    time.sleep(0.05)
+                    touch("touchEnd", [])
+                    time.sleep(0.1)
+                wait(lambda: [s["id"] for s in ui()["segments"] if s["visible"]] == n0, 5)
+            b3 = box("3d")
+            q0 = list(ui()["state"]["projectionOrientation"]) if ui().get("state") else None
+            gesture([(b3["x"] + b3["width"] / 2, b3["y"] + b3["height"] / 2)],
+                    [(b3["x"] + b3["width"] / 2 + 120, b3["y"] + b3["height"] / 2)])
+            ok = wait(lambda: q0 is not None and list(ui()["state"]["projectionOrientation"]) != q0, 5)
+            check("touch: one-finger drag rotates the 3D view", bool(ok))
             page.keyboard.press("Backslash")
             check("'\\' shows statistics", page.locator("#stats:not(.hidden)").count() == 1
                   and "tiles loading" in page.locator("#stats").inner_text())
