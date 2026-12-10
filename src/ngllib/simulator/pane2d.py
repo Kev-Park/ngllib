@@ -280,11 +280,14 @@ def tint_all(rgb: np.ndarray, ids: np.ndarray, alpha: float = 0.5) -> None:
     """
     uniq, inv = _unique_inverse(ids)
     lut = segment_colors(uniq).astype(np.float32)
-    lut[uniq == 0] = 0.0
-    col = lut[inv].reshape(ids.shape + (3,)) * 255.0
-    blend = alpha * col
-    blend += (1.0 - alpha) * rgb
-    np.copyto(rgb, blend, where=(ids != 0)[..., None], casting="unsafe")
+    # the per-pixel products alpha * (colour * 255), taken once per id
+    tinted = alpha * (lut * 255.0)
+    background = (inv == 0).reshape(ids.shape) if uniq.size and uniq[0] == 0 else None
+    keep = rgb[background] if background is not None else None
+    rgb *= (1.0 - alpha)
+    rgb += np.take(tinted, inv, axis=0).reshape(ids.shape + (3,))
+    if keep is not None:
+        rgb[background] = keep      # id 0 is not a segment: left untinted
 
 
 # Regions of the CAPTURE where Chrome draws UI and the simulator cannot.
