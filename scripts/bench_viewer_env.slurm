@@ -28,11 +28,11 @@ if [ -n "${BENCH_ARGS:-}" ]; then
   bench $BENCH_ARGS
   exit 0
 fi
-bench --roam 0 --episodes 3
-bench --episodes 4
-bench --episodes 4 --wait
-bench --episodes 4 --scale 1
-bench --procs 8 --fetch-workers 2 --episodes 3
-bench --procs 16 --fetch-workers 2 --episodes 3
-bench --procs 32 --fetch-workers 2 --episodes 3
-bench --procs 16 --fetch-workers 2 --episodes 3 --wait
+BANK=/tmp/viewer_bank_$SLURM_JOB_ID.json
+bench --build-bank $BANK --bank-size 40
+bench --bank $BANK --episodes 6 --wait
+bench --bank $BANK --episodes 6 --wait --ahead
+bench --bank $BANK --episodes 6 --ahead
+bench --bank $BANK --procs 16 --fetch-workers 2 --episodes 6 --wait --ahead
+bench --bank $BANK --procs 32 --fetch-workers 2 --episodes 6 --wait --ahead
+bench --bank $BANK --procs 32 --fetch-workers 2 --episodes 6 --ahead

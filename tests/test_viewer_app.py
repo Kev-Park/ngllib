@@ -402,3 +402,24 @@ def test_a_pane_never_cancels_another_panes_queued_tiles():
     assert list(cache._futs) == [xy[0]]
     cache.want([], "xz")
     assert cache.pending() == 0
+
+
+def test_an_owner_left_out_at_the_cap_is_listed_as_starved():
+    from concurrent.futures import Future
+
+    class QueuedPool:
+        def submit(self, fn, *args):
+            return Future()
+
+    cache = slices.TileCache(QueuedPool(), {"image": ("u", "image")}, max_inflight=2)
+    xy = [("image", 0, "xy", 0, i, 0, (2, 2)) for i in range(2)]
+    xz = [("image", 0, "xz", 0, i, 0, (2, 2)) for i in range(2)]
+    cache.want(xy, "xy")
+    cache.want(xz, "xz")
+    assert cache.starved == {"xz"} and not cache.has_room()
+    cache.want([], "xy")                     # xy's tiles go: there is room, and xz asks again
+    assert cache.has_room()
+    cache.want(xz, "xz", spare=1)            # a fetch that can wait leaves a slot free
+    assert cache.pending() == 1 and cache.starved == {"xz"}
+    cache.want(xz, "xz")
+    assert cache.pending() == 2 and not cache.starved

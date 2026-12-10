@@ -427,6 +427,8 @@ class Viewer:
         self._prefetch_key = None
         self._view_pals = {}             # slice pane -> {tile key: palette} drawn last frame
         self._missing: dict = {}         # (pane, layer) -> tiles of the view not loaded yet
+        self._ahead = None               # a state being loaded ahead of its use (prefetch_state)
+        self._ahead_roots: dict = {}     # its seg tile key -> mapping future, or True once mapped
         self._preview = None             # (points key, edits version, sides fn, per-tile cache)
         self.perf: dict[str, float] = {}
         self.deleted_layers: list[str] = []
@@ -499,6 +501,7 @@ class Viewer:
                 if now - self._last_prefetch > 0.5:
                     self._last_prefetch = now
                     self._prefetch_visible()
+                    self._prefetch_ahead()
                 if self._ui_dirty and now - self._last_ui > 1 / 30:
                     self._emit("ui", self.ui())
                     self._ui_dirty = False
@@ -1450,6 +1453,11 @@ class Viewer:
             if panes and self.state["settings"]["showSlices"]:
                 panes.append("3d")
             self._touch(panes)
+        if self.tiles.starved and self.tiles.has_room():
+            # A pane whose tiles did not fit under the in-flight cap asks again.
+            panes = [p for p in self.layout_panes if p in self.tiles.starved]
+            if panes:
+                self._touch(panes)
         mapped = False
         for key in [k for k, f in self._roots_pending.items() if f.done()]:
             fut = self._roots_pending.pop(key)
@@ -1543,6 +1551,69 @@ class Viewer:
                 edits.prefetch_parents(svs[svs != 0], roots)
         except Exception:  # noqa: BLE001 - warming is best effort
             logger.debug("prefetch failed", exc_info=True)
+
+    def prefetch_state(self, state: dict[str, Any] | None) -> None:
+        """Start loading what `state` will show -- its section tiles, their
+        segment mapping and its meshes -- while the current view stays up, so
+        a later `set_state` to it draws at once (an agent's next episode).
+        None stops."""
+        self._ahead_roots = {}
+        if state is None:
+            self._ahead = None
+            self.tiles.want([], "ahead")
+            return
+        st = copy.deepcopy(state)
+        st["settings"] = merge_settings(st.get("settings") or self.state["settings"])
+        st.setdefault("crossSectionOrientation", list(IDENTITY))
+        st.setdefault("layout", self.state["layout"])
+        self._ahead = st
+
+    def _prefetch_ahead(self) -> bool:
+        """One tick of `prefetch_state`; True once everything it needs is loaded."""
+        st = self._ahead
+        if st is None:
+            return True
+        cur, self.state = self.state, st          # plan the tiles as that state will
+        try:
+            keys = []
+            if not self.oblique():
+                for name in self.layout_panes:
+                    pane = self.panes[name]
+                    if pane.axis is None:
+                        continue
+                    W, H = pane.px
+                    for layer in ("image", "segmentation"):
+                        if st["settings"][layer]["visible"]:
+                            plan, _ = self._plan(layer, self._level(layer, pane), pane, self.pos_nm(), W, H)
+                            keys.extend(p[0] for p in plan)
+        finally:
+            self.state = cur
+        missing = [k for k in keys if not self.tiles.has(k)]
+        # The view on screen comes first: leave it a share of the fetch slots.
+        self.tiles.want(missing, "ahead", spare=self._fetch_workers)
+        ready = not missing
+        for k in keys:
+            if k[0] != "segmentation" or self._ahead_roots.get(k) is True:
+                continue
+            data = self.tiles.get(k)
+            if data is None:
+                continue
+            fut = self._ahead_roots.get(k)
+            if fut is None:
+                if self.edits.resolvable(data[0]):
+                    self._ahead_roots[k] = True
+                    continue
+                fut = self._ahead_roots[k] = self.edits.resolve_async(data[0])
+            if fut.done():
+                self._ahead_roots[k] = True
+            else:
+                ready = False
+        for seg in visible(st.get("segments", [])):
+            for mid in self._mesh_ids(seg):
+                self._submit_mesh(mid)
+                if mid in self._mesh_futs:
+                    ready = False
+        return ready
 
     def _prefetch_mesh(self, root) -> None:
         for mid in self._mesh_ids(root):

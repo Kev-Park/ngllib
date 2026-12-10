@@ -31,6 +31,7 @@ class HeadlessViewer:
         self.viewer = v = Viewer(dataset=dataset, state={"layout": layout, **(state or {})}, **kwargs)
         v._setup()
         self._frames: dict[str, np.ndarray] = {}
+        self.ahead_ready = True
         self.seconds = {"handle": 0.0, "poll": 0.0, "slices": 0.0, "3d": 0.0}
         panes = panes or {n: (640, 640) for n in v.layout_panes}
         self.send({"t": "resize", "panes": {n: list(wh) for n, wh in panes.items()}, "scale": scale})
@@ -44,9 +45,24 @@ class HeadlessViewer:
     def loading(self) -> bool:
         """Whether the view still lacks tiles, segment colours, meshes or an
         edit's result (tiles fetched ahead of the view do not count)."""
+        return any(self.pending().values())
+
+    def pending(self) -> dict[str, bool]:
+        """What the view is waiting for, by kind."""
         v = self.viewer
-        return bool(any(v._missing.get((n, layer)) for n in v.layout_panes for layer in ("image", "segmentation"))
-                    or v._roots_pending or v._mesh_futs or v._edit_fut is not None)
+        slices = [n for n in v.layout_panes if n != "3d"]
+        return {"image": any(v._missing.get((n, "image")) for n in slices),
+                "segmentation": any(v._missing.get((n, "segmentation")) for n in slices),
+                "mapping": bool(v._roots_pending),
+                "mesh": any(mid in v._mesh_futs for mid in v._draw_ids()[0]),
+                "edit": v._edit_fut is not None}
+
+    def prefetch(self, state: dict[str, Any] | None) -> None:
+        """Load a state ahead of its use (the next episode) while this one
+        runs; `ahead_ready` turns True when a `set_state` to it would draw
+        complete at once."""
+        self.viewer.prefetch_state(state)
+        self.ahead_ready = state is None
 
     def render(self) -> dict[str, np.ndarray]:
         """Every pane of the layout, (H, W, 3) uint8. Only panes whose content
@@ -59,6 +75,8 @@ class HeadlessViewer:
         if now - v._last_prefetch > 0.5:
             v._last_prefetch = now
             v._prefetch_visible()
+        if v._ahead is not None:
+            self.ahead_ready = v._prefetch_ahead()
         t1 = time.perf_counter()
         self.seconds["poll"] += t1 - t0
         names = v.layout_panes

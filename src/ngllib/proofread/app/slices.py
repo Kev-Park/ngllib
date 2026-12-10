@@ -136,7 +136,9 @@ class TileCache:
     never queues a backlog of stale fetches. Ownership matters: a pane is
     redrawn only when something of its own changes, so one pane cancelling
     another's queued tiles would leave that pane waiting for tiles nobody
-    is fetching.
+    is fetching. For the same reason an owner whose tiles did not fit under
+    the cap is listed in `starved`, for the caller to ask again once a slot
+    frees. `spare` keeps that many slots free (for fetches that can wait).
     """
 
     def __init__(self, pool, layers: dict[str, tuple[str, str]], *,
@@ -146,6 +148,7 @@ class TileCache:
         self._tiles: OrderedDict = OrderedDict()
         self._futs: dict = {}
         self._owners: dict = {}                   # in-flight key -> the panes that want it
+        self.starved: set = set()                 # owners with tiles left out at the cap
         self._bytes = 0
         self._budget = budget_bytes
         self._cap = max_inflight
@@ -170,8 +173,12 @@ class TileCache:
     def pending(self) -> int:
         return len(self._futs)
 
-    def want(self, keys, owner=None) -> None:
+    def has_room(self) -> bool:
+        return len(self._futs) < self._cap
+
+    def want(self, keys, owner=None, spare: int = 0) -> None:
         wanted = set(keys)
+        self.starved.discard(owner)
         for k in [k for k in self._futs if k not in wanted]:
             owners = self._owners[k]
             owners.discard(owner)
@@ -183,7 +190,8 @@ class TileCache:
             if key in self._futs:
                 self._owners[key].add(owner)
                 continue
-            if len(self._futs) >= self._cap:
+            if len(self._futs) >= self._cap - spare:
+                self.starved.add(owner)
                 continue
             layer, mip, axis, w, tu, tv, shape = key
             url, kind = self._layers[layer]
@@ -217,5 +225,6 @@ class TileCache:
             f.cancel()
         self._futs.clear()
         self._owners.clear()
+        self.starved.clear()
         self._tiles.clear()
         self._bytes = 0
