@@ -451,7 +451,10 @@ def worker_mesh_warm(source: Source) -> bool:
     store = _WORKER_MESHES.get(source)
     if store is None:
         store = _WORKER_MESHES[source] = MeshStore(source)
-    if source.dataset.seg_url.startswith("graphene://"):
+    # Only where meshes actually come from the graphene source: with a static
+    # export (mesh_url) the graphene fetcher is a rare fallback, and warming
+    # it starts its decode processes in every mesh worker for nothing.
+    if source.dataset.seg_url.startswith("graphene://") and not source.dataset.mesh_url:
         store._graphene().warm()
     return True
 
