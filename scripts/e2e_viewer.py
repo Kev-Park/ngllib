@@ -846,8 +846,10 @@ def main():
         row = """(() => { const c = window.__viewer.panes['xy'].canvas;
             const d = c.getContext('2d').getImageData(0, Math.floor(c.height / 2), c.width, 1).data;
             const g = []; for (let i = 0; i < d.length; i += 4) g.push(d[i]); return g; })()"""
+        page.mouse.move(cx, cy)             # the hover highlight this causes is in both rows
+        settle("xy")
         before = np.asarray(page.evaluate(row), float)
-        page.mouse.move(cx, cy)
+        shot("drag_before")
         page.mouse.down()
         for i in range(1, 9):
             page.mouse.move(cx + 5 * i, cy)
@@ -855,14 +857,18 @@ def main():
         # canvas can still be one mouse move behind on a slow machine.
         after = np.asarray(page.evaluate(
             "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(%s))))" % row), float)
+        shot("drag_during")
         page.mouse.up()
+        np.save(os.path.join(args.out, "drag_rows.npy"), np.stack([before, after]))
         k = 40
 
-        def diff(j):
-            return float(np.abs(after[80 + j:-80] - before[80:-80 - j]).mean()) if j else                 float(np.abs(after[80:-80] - before[80:-80]).mean())
+        def diff(j):                        # mean difference if the row moved right by j px
+            n = len(before)
+            return float(np.abs(after[100 + j:n - 100 + j] - before[100:n - 100]).mean())
         shifted, still = diff(k), diff(0)
-        check("canvas follows the drag immediately", shifted < still, shifted=round(shifted, 1), unshifted=round(still, 1),
-              shows_shift_px=min(range(0, 61), key=diff))
+        best = min(range(-90, 91), key=diff)
+        check("canvas follows the drag immediately", shifted < still and abs(best - k) <= 2,
+              shifted=round(shifted, 1), unshifted=round(still, 1), best_shift_px=best, at_best=round(diff(best), 1))
 
         # ---------------------------------------------------------- robustness
         page.set_viewport_size({"width": 1100, "height": 700})
