@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from typing import Any
 
 import numpy as np
@@ -64,6 +65,8 @@ class ViewerRenderer:
         self.hv: HeadlessViewer | None = None
         self._after_reset = False
         self.timeouts = 0                            # observations returned before they were complete
+        self.timeout_kinds: dict[str, int] = {}      # what they were still waiting for
+        self.wait_seconds = 0.0                      # time spent waiting for views to complete
 
     # ------------------------------------------------------------------ geometry
 
@@ -151,8 +154,20 @@ class ViewerRenderer:
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         hv = self.hv
         if self.wait or self._after_reset:
-            if not hv.settle(self.reset_timeout if self._after_reset else self.step_timeout):
+            t0 = time.monotonic()
+            done = hv.settle(self.reset_timeout if self._after_reset else self.step_timeout)
+            self.wait_seconds += time.monotonic() - t0
+            if not done:
                 self.timeouts += 1
+                kinds = "+".join(k for k, on in hv.pending().items() if on) or "redraw"
+                self.timeout_kinds[kinds] = self.timeout_kinds.get(kinds, 0) + 1
+                if self.timeouts <= 5:
+                    st = hv.viewer.state
+                    logger.warning("view incomplete after %.0f s (%s): position=%s xs=%.3g proj=%.4g segments=%d "
+                                   "tiles in flight=%d failures=%d last=%s",
+                                   time.monotonic() - t0, kinds, [round(c) for c in st["position"]],
+                                   st["crossSectionScale"], st["projectionScale"], len(st["segments"]),
+                                   hv.viewer.tiles.pending(), hv.viewer.tiles.failures, hv.viewer.tiles.last_error)
         self._after_reset = False
         panes = hv.render()
         state = S.coerce({k: copy.deepcopy(hv.viewer.state[k]) for k in VIEW_KEYS if k in hv.viewer.state})
