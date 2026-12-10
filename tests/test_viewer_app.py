@@ -357,3 +357,25 @@ def test_mesh_resolution_setting_picks_the_level():
     assert submit("5", force=True) == 1          # a resident full mesh is swapped down
     seg["meshResolution"] = "full"
     assert submit("5") is None                   # full and resident: nothing to do
+
+
+def test_slow_panes_are_held_back_only_while_input_drives_another():
+    v = bare_viewer()
+    v.state["layout"] = "4panel"
+    v.panes = {n: Pane(n) for n in ("xy", "xz", "yz", "3d")}
+    v._dirty = {"xy", "xz", "yz", "3d"}
+    now = 100.0
+    v._last_input, v._input_pane = now - 0.05, "xy"
+    for p in v.panes.values():
+        p.last_frame = now - 0.05
+    v.perf = {"xy": 8, "xz": 8, "yz": 8, "3d": 8}          # fast machine: every pane every frame
+    assert not any(v._defer(n, now) for n in v.panes)
+    v.perf = {"xy": 20, "xz": 15, "yz": 15, "3d": 17}      # slow CPU: the driven pane keeps its rate
+    assert not v._defer("xy", now) and v._defer("xz", now) and v._defer("3d", now)
+    v.panes["xz"].last_frame = now - 0.3                   # held-back panes still update ~5/s
+    assert not v._defer("xz", now)
+    v._input_pane = None                                   # keys: no pane to favour
+    assert not v._defer("yz", now)
+    v._last_input = now - 1.0                              # input paused: everything catches up
+    v._input_pane = "xy"
+    assert not any(v._defer(n, now) for n in v.panes)

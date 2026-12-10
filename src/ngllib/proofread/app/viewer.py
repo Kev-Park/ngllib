@@ -236,6 +236,7 @@ class Pane:
         self.seq = 0
         self.inflight = 0
         self.slice_rgb = None          # last composed slice (no overlays), for the 3D plane
+        self.last_frame = 0.0          # monotonic time of the last frame sent
 
     @property
     def px(self) -> tuple[int, int]:
@@ -421,7 +422,7 @@ class Viewer:
         self._loading = None
         self._last_prefetch = 0.0
         self._last_input = 0.0
-        self._last_3d = 0.0
+        self._input_pane: str | None = None   # the pane the latest pointer input went to
         self._selected_annotation = None  # Ctrl+right-click
         self._prefetch_key = None
         self._view_pals = {}             # slice pane -> {tile key: palette} drawn last frame
@@ -507,6 +508,7 @@ class Viewer:
             return
         if t in ("move", "wheel", "key", "down"):
             self._last_input = time.monotonic()
+            self._input_pane = m.get("pane") if t != "key" else None
         if t == "move":                    # the bulk of a recording: keep it compact
             self._record("move", pane=m.get("pane"), x=m.get("x"), y=m.get("y"),
                          b=m.get("buttons", 0), s=int(bool(m.get("shift"))))
@@ -2075,13 +2077,22 @@ class Viewer:
 
     # ------------------------------------------------------------------ frames
 
-    def _defer_3d(self) -> bool:
-        """Whether to hold back a slow 3D frame (software GL: 100+ ms) while
-        input keeps coming, so the slices stay responsive; it still updates
-        twice a second, and in full once input pauses."""
-        now = time.monotonic()
-        return (self.perf.get("3d", 0) > 30 and now - self._last_input < 0.25
-                and now - self._last_3d < 0.5)
+    def _defer(self, name: str, now: float) -> bool:
+        """Whether to hold back a pane other than the one under the pointer
+        while input keeps coming: a slow 3D pane (software GL: 100+ ms) to
+        twice a second, and the other panes to five times a second when
+        drawing every changed pane would fall under 30 frames/s (a slow CPU).
+        The pane being driven stays at full rate; all of them catch up as
+        soon as input pauses."""
+        if now - self._last_input >= 0.25 or name == self._input_pane:
+            return False
+        since = now - self.panes[name].last_frame
+        if name == "3d" and self.perf.get("3d", 0) > 30:
+            return since < 0.5
+        if self._input_pane is None:
+            return False
+        cost = sum(self.perf.get(n, 0) for n in self._dirty if n in self.layout_panes)
+        return cost > 33 and since < 0.2
 
     def _render_dirty(self) -> None:
         from PIL import Image
@@ -2093,7 +2104,7 @@ class Viewer:
             pane = self.panes[name]
             if pane.inflight >= 2 or pane.css == (1, 1):
                 continue
-            if name == "3d" and self._defer_3d():
+            if self._defer(name, time.monotonic()):
                 continue
             self._dirty.discard(name)
             t0 = time.perf_counter()
@@ -2103,11 +2114,11 @@ class Viewer:
                 img = self._overlay_slice(pane, img)
             else:
                 img = self._render_3d(pane)
-                self._last_3d = time.monotonic()
             buf = io.BytesIO()
             Image.fromarray(img).save(buf, format="JPEG", quality=self.jpeg_quality, subsampling=0)
             pane.seq += 1
             pane.inflight += 1
+            pane.last_frame = time.monotonic()
             data = buf.getvalue()
             self.perf[name] = round((time.perf_counter() - t0) * 1000, 1)
             # The view the frame shows (centre nm, nm per pixel): the client

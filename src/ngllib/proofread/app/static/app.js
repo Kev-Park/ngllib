@@ -480,6 +480,10 @@ function renderLayerTabs(m) {
       if (e.ctrlKey || e.metaKey) { openSidePanel(L.key); return; }
       cmd("layer_visible", { layer: L.key });
     });
+    // macOS turns Ctrl+click into a context-menu event and never fires click.
+    tab.addEventListener("contextmenu", (e) => {
+      if (e.ctrlKey) { e.preventDefault(); openSidePanel(L.key); }
+    });
     host.append(tab);
   });
 }

@@ -40,9 +40,11 @@ def main():
         from ngllib.proofread import demo
         known = str(demo.root_id(5))
         csv_pts = ((300, 280, 12), (310, 270, 13))
+        z_typed = 20
     else:
         known = "720575940621039145"
         csv_pts = ((174300, 68300, 3862), (174400, 68200, 3863))
+        z_typed = 3900
     os.makedirs(args.out, exist_ok=True)
 
     from playwright.sync_api import sync_playwright
@@ -591,9 +593,9 @@ def main():
             op.fill("0.8")
             ok = wait(lambda: abs(ui()["settings"]["segmentation"]["selectedAlpha"] - 0.8) < 1e-6, 5)
             check("opacity slider sets selectedAlpha", bool(ok))
-            page.locator("#pos-2").fill("3900")
+            page.locator("#pos-2").fill(str(z_typed))
             page.locator("#pos-2").press("Enter")
-            ok = wait(lambda: int(pos()[2]) == 3900, 5)
+            ok = wait(lambda: int(pos()[2]) == z_typed, 5)
             check("typing a position moves there", bool(ok), z=pos()[2])
             page.locator(".ltab", has_text="image").locator(".x").click()
             ok = wait(lambda: "image" in ui().get("deleted", []), 5)
@@ -610,7 +612,7 @@ def main():
             page.keyboard.up("Control")
             ok = wait(lambda: len(ui().get("annotations", [])) == 1, 5)
             check("annotation tool: Ctrl+click adds a point", bool(ok))
-            wait(lambda: page.locator("#sp-body .ann").count() == 1, 5)
+            wait(lambda: page.locator("#sp-body .ann:not(.bounds)").count() == 1, 5)   # the bounds row is an .ann too
             with page.expect_download() as dl:
                 page.locator('button[title="Download the annotations"]').click()
             text = open(dl.value.path(), encoding="utf-8").read()
