@@ -821,6 +821,11 @@ def main():
             shot("chrome_error")
 
         # ---------------------------------------------------------- interactivity under a drag
+        # The checks above leave the segmentation at 0.8 opacity with nothing
+        # selected -- a nearly flat section, in which a shifted row cannot be
+        # told from an unshifted one. Back to the default before comparing pixels.
+        app.viewer.post({"t": "cmd", "name": "set", "args": {"layer": "segmentation", "key": "selectedAlpha", "value": 0.5}})
+        wait(lambda: abs(ui()["settings"]["segmentation"]["selectedAlpha"] - 0.5) < 1e-6, 5)
         settle("xy")
         cx, cy = center("xy")
         s0 = seq("xy")
