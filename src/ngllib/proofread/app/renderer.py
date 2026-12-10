@@ -180,6 +180,10 @@ class ViewerRenderer:
         panes = hv.render()
         self.observations += 1
         self.incomplete += hv.loading()
+        if self.observations % 2000 == 0:
+            logger.info("viewer backend: %d observations, %.1f%% drawn while still loading, %.0f ms mean wait, %d timeouts",
+                        self.observations, 100 * self.incomplete / self.observations,
+                        1000 * self.wait_seconds / self.observations, self.timeouts)
         state = S.coerce({k: copy.deepcopy(hv.viewer.state[k]) for k in VIEW_KEYS if k in hv.viewer.state})
         return state, self._frame(panes)
 
