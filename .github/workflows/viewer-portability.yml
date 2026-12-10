@@ -64,7 +64,12 @@ jobs:
         if: always() && env.HAS_CAVE_TOKEN == 'true'
         env:
           CAVE_TOKEN: ${{ secrets.CAVE_TOKEN }}
-        run: python -c "import json, os, pathlib; d = pathlib.Path.home() / '.cloudvolume' / 'secrets'; d.mkdir(parents=True, exist_ok=True); (d / 'cave-secret.json').write_text(json.dumps({'token': os.environ['CAVE_TOKEN']}))"
+        shell: python
+        run: |
+          import json, os, pathlib
+          d = pathlib.Path.home() / ".cloudvolume" / "secrets"
+          d.mkdir(parents=True, exist_ok=True)
+          (d / "cave-secret.json").write_text(json.dumps({"token": os.environ["CAVE_TOKEN"]}))
       - name: End-to-end on FlyWire (public data, then the Sandbox)
         if: always() && env.HAS_CAVE_TOKEN == 'true'
         run: python scripts/e2e_viewer.py --out e2e_flywire --dataset public
