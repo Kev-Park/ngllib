@@ -253,20 +253,38 @@ def compose_left_parts(em_gray, ids, visible, not_selected_alpha: float = 0.0) -
     return canvas
 
 
+def _unique_inverse(ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """np.unique(ids, return_inverse=True) for an id tile, by run length.
+
+    A segmentation tile is long runs of one id, so sorting only the run heads
+    (a few percent of the pixels) gives the same sorted uniques and the same
+    inverse as sorting every pixel -- which was the largest single cost of an
+    env step in SHOW_ALL mode (py-spy, 2026-12-10)."""
+    flat = np.ascontiguousarray(ids).reshape(-1)
+    if not flat.size:
+        return flat.copy(), np.zeros(0, dtype=np.intp)
+    head = np.empty(flat.size, dtype=bool)
+    head[0] = True
+    np.not_equal(flat[1:], flat[:-1], out=head[1:])
+    uniq, run_inv = np.unique(flat[head], return_inverse=True)
+    return uniq, run_inv.reshape(-1)[np.cumsum(head) - 1]
+
+
 def tint_all(rgb: np.ndarray, ids: np.ndarray, alpha: float = 0.5) -> None:
     """Colour every segment in an id tile, in place.
 
     One LUT pass rather than a mask per id: a pane at this zoom holds hundreds
-    of distinct segments, and this path runs whenever the selection is empty.
+    of distinct segments, and this path runs whenever the selection is empty
+    -- every step of a task that selects nothing. Pixels are identical to the
+    per-id blend (segment_colors is bit-identical to segment_color).
     """
-    uniq, inv = np.unique(ids, return_inverse=True)
-    lut = np.zeros((uniq.size, 3), dtype=np.float32)
-    for k, seg in enumerate(uniq):
-        if seg:
-            lut[k] = segment_color(int(seg))
+    uniq, inv = _unique_inverse(ids)
+    lut = segment_colors(uniq).astype(np.float32)
+    lut[uniq == 0] = 0.0
     col = lut[inv].reshape(ids.shape + (3,)) * 255.0
-    nz = ids != 0
-    rgb[nz] = alpha * col[nz] + (1.0 - alpha) * rgb[nz]
+    blend = alpha * col
+    blend += (1.0 - alpha) * rgb
+    np.copyto(rgb, blend, where=(ids != 0)[..., None], casting="unsafe")
 
 
 # Regions of the CAPTURE where Chrome draws UI and the simulator cannot.
