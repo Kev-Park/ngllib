@@ -20,7 +20,7 @@ import numpy as np
 
 from .geometry import ChunkGeometry
 
-VERSION = 1
+VERSION = 2
 SHAPE = (512, 512, 24)                  # voxels at mip 0
 RES = (4.0, 4.0, 40.0)                  # nm per voxel at mip 0
 CHUNK = (128, 128, 8)                   # graph chunk, mip-0 voxels
@@ -249,10 +249,20 @@ def _surface(mask: np.ndarray, res) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _write_meshes(seg_dir: Path, sv1: np.ndarray, root_of_sv: dict, res1) -> None:
-    """Legacy precomputed meshes, one per root, from the mip-1 labels."""
+    """Multi-resolution Draco meshes (one level, one fragment) per root, from
+    the mip-1 labels. The legacy format's `{id}:0` names are not valid file
+    names on Windows."""
+    import DracoPy
+    from cloudvolume.datasource.precomputed.mesh.multilod import MultiLevelPrecomputedMeshManifest
+
+    bits = 16
+    q = 2 ** bits - 1
+    extent = np.asarray(SHAPE, dtype=np.float64) * np.asarray(RES)      # nm; model space = nm
     mdir = seg_dir / "mesh"
     mdir.mkdir(parents=True, exist_ok=True)
-    (mdir / "info").write_text(json.dumps({"@type": "neuroglancer_legacy_mesh"}))
+    (mdir / "info").write_text(json.dumps({
+        "@type": "neuroglancer_multilod_draco", "vertex_quantization_bits": bits,
+        "transform": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "lod_scale_multiplier": 1.0}))
     flat = sv1.ravel()
     uniq, inv = np.unique(flat, return_inverse=True)
     roots = np.asarray([root_of_sv.get(int(s), 0) for s in uniq], dtype=np.uint64)[inv].reshape(sv1.shape)
@@ -260,12 +270,15 @@ def _write_meshes(seg_dir: Path, sv1: np.ndarray, root_of_sv: dict, res1) -> Non
         if r == 0:
             continue
         v, f = _surface(roots == r, res1)
-        frag = f"{int(r)}:0:all"
-        with open(mdir / frag, "wb") as fh:
-            fh.write(np.uint32(len(v)).tobytes())
-            fh.write(v.astype("<f4").tobytes())
-            fh.write(f.astype("<u4").tobytes())
-        (mdir / f"{int(r)}:0").write_text(json.dumps({"fragments": [frag]}))
+        stored = np.clip(np.round(v / extent * q), 0, q)
+        frag = DracoPy.encode(stored.astype(np.float32), f.astype(np.uint32), quantization_bits=bits,
+                              quantization_range=float(q), quantization_origin=[0.0, 0.0, 0.0])
+        manifest = MultiLevelPrecomputedMeshManifest(
+            segment_id=int(r), chunk_shape=extent, grid_origin=np.zeros(3), num_lods=1,
+            lod_scales=np.ones(1), vertex_offsets=np.zeros((1, 3)), num_fragments_per_lod=[1],
+            fragment_positions=[np.zeros((1, 3))], fragment_offsets=[len(frag)])
+        (mdir / f"{int(r)}.index").write_bytes(manifest.to_binary())
+        (mdir / str(int(r))).write_bytes(frag)
 
 
 def _generate(path: Path) -> None:

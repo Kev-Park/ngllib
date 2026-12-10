@@ -69,3 +69,11 @@ def test_meshes_are_served_per_root(world):
     lo, hi = v.min(axis=0), v.max(axis=0)
     ext = np.asarray(demo.SHAPE) * np.asarray(demo.RES)
     assert (lo >= -1).all() and (hi <= ext + 1).all()          # in nm, inside the volume
+
+
+def test_file_names_are_portable(world):
+    from pathlib import Path
+
+    spec, _ = world
+    names = [p.name for p in Path(spec["graph_tables"]).parent.rglob("*")]
+    assert names and not [n for n in names if set(n) & set(':*?"<>|')]   # invalid on Windows
