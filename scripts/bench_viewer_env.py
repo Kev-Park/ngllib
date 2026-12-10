@@ -135,6 +135,35 @@ def settle_timed(hv, timeout: float, waits: dict) -> list[str]:
     return stuck if now > timeout else []
 
 
+def click(pane: str, x: float, y: float):
+    return [{"t": "down", "pane": pane, "x": x, "y": y, "button": 0},
+            {"t": "up", "pane": pane, "x": x, "y": y, "button": 0}]
+
+
+def edit_macro(rng, hv, w: int, h: int):
+    """A two-point merge or split as a proofreader does it: the tool's key,
+    two clicks in the section, the key again. One (kind, messages) per step.
+    A split's points are two supervoxels of one segment in view (an agent
+    would see them; here they are read from the engine), a merge's any two."""
+    v = hv.viewer
+    pane = v.panes["xy"]
+    pts = [(float(rng.uniform(0.15 * w, 0.85 * w)), float(rng.uniform(0.15 * h, 0.85 * h))) for _ in range(40)]
+    kind = "split" if rng.random() < 0.5 else "merge"
+    a, b = pts[0], pts[1]
+    if kind == "split":
+        seen = {}
+        for p in pts:
+            sv = v._sv_at(pane, *p)
+            root = int(v.edits.resolve([sv])[0]) if sv and v.edits.resolvable([sv]) else 0
+            if root and root in seen and seen[root][1] != sv:
+                a, b = seen[root][0], p
+                break
+            if root:
+                seen.setdefault(root, (p, sv))
+    mode = {"t": "cmd", "name": "merge_mode" if kind == "merge" else "cut_mode", "args": {}}
+    return [("tool", [mode]), ("pick", click("xy", *a)), (kind, click("xy", *b)), ("tool", [mode])]
+
+
 def run(args) -> dict:
     from ngllib.proofread.app.headless import HeadlessViewer
 
@@ -169,7 +198,7 @@ def run(args) -> dict:
         return st
 
     reset_s, step_ms, kinds, complete, ahead_ready = [], [], {}, 0, 0
-    step_waits, reset_waits, stuck = {}, {}, {}
+    step_waits, reset_waits, stuck, edits = {}, {}, {}, {}
     for k in hv.seconds:
         hv.seconds[k] = 0.0
     wall0 = time.monotonic()
@@ -179,8 +208,8 @@ def run(args) -> dict:
         st = nxt
         t0 = time.monotonic()
         ahead_ready += bool(args.ahead and ep and hv.ahead_ready)
-        hv.prefetch(None)
-        hv.send({"t": "cmd", "name": "set_state", "args": {"state": st}})
+        hv.reset(st)
+        queue = []
         settle_timed(hv, args.reset_timeout, reset_waits)
         if not bank:
             hv.send({"t": "dblclick", "pane": "xy", "x": w / 2, "y": h / 2})     # the episode's segment
@@ -190,7 +219,9 @@ def run(args) -> dict:
         if args.ahead:
             hv.prefetch(nxt)
         for _ in range(args.steps):
-            kind, msgs = make_action(rng, w, h, has_3d)
+            if not queue and rng.random() < args.edit_rate:
+                queue = edit_macro(rng, hv, w, h)
+            kind, msgs = queue.pop(0) if queue else make_action(rng, w, h, has_3d)
             t0 = time.perf_counter()
             hv.send(*msgs)
             if args.wait:
@@ -204,6 +235,9 @@ def run(args) -> dict:
             step_ms.append(dt * 1000)
             kinds.setdefault(kind, []).append(dt * 1000)
             complete += not hv.loading()
+            if kind in ("merge", "split") and args.wait:
+                word = v.status[0].split(":")[0][:28]
+                edits[word] = edits.get(word, 0) + 1
     wall = time.monotonic() - wall0
     n = len(step_ms)
     out = {
@@ -215,7 +249,7 @@ def run(args) -> dict:
         "by_action_mean_ms": {k: round(float(np.mean(t)), 1) for k, t in sorted(kinds.items())},
         "step_wait_ms_per_step": {k: round(1000 * t / n, 2) for k, t in sorted(step_waits.items())},
         "reset_wait_s_per_reset": {k: round(t / args.episodes, 2) for k, t in sorted(reset_waits.items())},
-        "stuck": stuck,
+        "stuck": stuck, "edit_rate": args.edit_rate, "edits": edits,
         "gl": None if v.gl is None else v.gl.ctx.info.get("GL_RENDERER"),
         "setup_s": round(setup_s, 1), "first_view_s": round(first_view_s, 1), "first_view_complete": first_ok,
         "episodes": args.episodes, "steps": n,
@@ -245,7 +279,7 @@ def run_many(args) -> dict:
         cmd = [sys.executable, os.path.abspath(__file__), "--json", os.path.join(tmp, f"{i}.json"),
                "--seed", str(args.seed + i), "--procs", "1"]
         for k in ("dataset", "size", "scale", "layout", "episodes", "steps", "roam", "roam_z",
-                  "fetch_workers", "reset_timeout", "step_timeout", "bank"):
+                  "fetch_workers", "reset_timeout", "step_timeout", "bank", "edit_rate"):
             val = getattr(args, k)
             if val is not None:
                 cmd += ["--" + k.replace("_", "-"), str(val)]
@@ -281,6 +315,10 @@ def run_many(args) -> dict:
         "reset_wait_s_per_reset": {k: round(float(np.mean([r["reset_wait_s_per_reset"].get(k, 0) for r in results])), 2)
                                    for k in sorted({k for r in results for k in r["reset_wait_s_per_reset"]})},
         "stuck": {k: sum(r["stuck"].get(k, 0) for r in results) for k in sorted({k for r in results for k in r["stuck"]})},
+        "edit_rate": results[0]["edit_rate"],
+        "edits": {k: sum(r["edits"].get(k, 0) for r in results) for k in sorted({k for r in results for k in r["edits"]})},
+        "by_action_mean_ms": {k: round(float(np.mean([r["by_action_mean_ms"][k] for r in results if k in r["by_action_mean_ms"]])), 1)
+                              for k in sorted({k for r in results for k in r["by_action_mean_ms"]})},
         "node_sps_stepping": round(sum(r["sps_stepping"] for r in results), 1),
         "node_sps_with_resets": round(sum(r["sps_with_resets"] for r in results), 1),
         "env_sps_stepping_median": med("sps_stepping"),
@@ -315,6 +353,8 @@ def main() -> None:
     ap.add_argument("--bank", default=None, help="episode starts from --build-bank")
     ap.add_argument("--ahead", action="store_true", help="load the next episode while the current one runs")
     ap.add_argument("--coarse-meshes", action="store_true", help="the Rendering tab's Resolution (mesh): coarse")
+    ap.add_argument("--edit-rate", type=float, default=0.0,
+                    help="chance per step of starting a two-point merge or split (4 steps)")
     args = ap.parse_args()
     if args.build_bank:
         out = build_bank(args)

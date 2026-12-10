@@ -38,13 +38,11 @@ mkdir -p $NGL_APP_CACHE_DIR
 COMMON="--bank $BANK --wait --ahead --coarse-meshes"
 bench $COMMON --episodes 12
 bench $COMMON --episodes 12
-bench --bank $BANK --wait --ahead --episodes 12
-bench --bank $BANK --wait --ahead --episodes 12
-bench $COMMON --procs 32 --fetch-workers 2 --episodes 6
-bench $COMMON --procs 32 --fetch-workers 2 --episodes 6
-bench $COMMON --procs 64 --fetch-workers 1 --episodes 6
-bench $COMMON --procs 64 --fetch-workers 1 --episodes 6
-bench --bank $BANK --ahead --coarse-meshes --procs 32 --fetch-workers 2 --episodes 6
+bench $COMMON --episodes 12 --edit-rate 0.02
+bench $COMMON --episodes 12 --edit-rate 0.02
+bench $COMMON --procs 32 --fetch-workers 2 --episodes 6 --edit-rate 0.02
+bench $COMMON --procs 32 --fetch-workers 2 --episodes 6 --edit-rate 0.02
+bench --bank $BANK --ahead --coarse-meshes --procs 32 --fetch-workers 2 --episodes 6 --edit-rate 0.02
 echo "== cache $(du -sh $NGL_APP_CACHE_DIR | cut -f1), $(find $NGL_APP_CACHE_DIR -type f | wc -l) files"
 for k in tiles roots meshes; do echo "   $k $(du -sh $NGL_APP_CACHE_DIR/$k 2>/dev/null | cut -f1)"; done
 rm -rf "$NGL_APP_CACHE_DIR"

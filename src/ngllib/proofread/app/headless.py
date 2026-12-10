@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 
+from ..session import ProofreadingSession
 from .viewer import Viewer
 
 
@@ -44,6 +45,26 @@ class HeadlessViewer:
         for m in msgs:
             self.viewer._handle(m)
         self.seconds["handle"] += time.perf_counter() - t0
+
+    def reset(self, state: dict[str, Any]) -> None:
+        """Start an episode at `state`: sandboxed edits, tool modes and the
+        undo history of the last one are dropped (edits written to a server
+        stay). An edit still running is finished first, so its result cannot
+        land in the new episode."""
+        v = self.viewer
+        if v._edit_fut is not None:
+            wait_any([v._edit_fut[2]])
+            v._edit_fut = None
+            v._busy = None
+        if hasattr(v.edits, "reset"):
+            v.edits.reset()
+        v.session = ProofreadingSession(v.edits)
+        v._tool = v._drag = v._preview = None
+        v._history.clear()
+        v._future.clear()
+        self.prefetch(None)
+        self.send({"t": "cmd", "name": "set_state", "args": {"state": state}})
+        v._committed = v._snapshot()
 
     def loading(self) -> bool:
         """Whether the view still lacks tiles, segment colours, meshes or an
