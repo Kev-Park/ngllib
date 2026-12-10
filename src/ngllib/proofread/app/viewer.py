@@ -79,6 +79,20 @@ DATASETS: dict[str, dict[str, Any]] = {
         "start": {"position": [158581.0, 72226.0, 2189.0], "crossSectionScale": 1.0,
                   "projectionScale": 20000.0, "segments": []},
     },
+    # Generated locally on first use (ngllib.proofread.demo): no network, no
+    # token. For trying the viewer offline and for CI.
+    "demo": {
+        "title": "Offline demo",
+        "image_name": "Demo-image",
+        "seg_name": "Demo-segmentation",
+        "demo": True,
+        "em": None, "seg": None, "mesh": None,
+        "voxel_nm": (4.0, 4.0, 40.0),
+        "em_min_mip": 0,
+        "writable": False,
+        "start": {"position": [256.0, 256.0, 12.0], "crossSectionScale": 1.0,
+                  "projectionScale": 3000.0, "segments": [str((10 << 56) | 1)]},
+    },
 }
 
 LAYOUTS = ("xy-3d", "4panel", "xy", "3d")
@@ -269,6 +283,9 @@ def make_edits(spec: dict[str, Any], mode: str, token: str | None = None):
     remote = mode == "remote"
     if remote and not spec.get("writable"):
         raise ValueError(f"{spec['title']} is read-only; use local (sandboxed) edits")
+    if spec.get("graph_tables"):                       # the offline demo
+        from .. import demo
+        return LocalEdits(demo.DemoGraph.load(spec["graph_tables"]), demo.GEOM)
     graph = ChunkedGraph.from_source(spec["seg"], token, allow_writes=remote)
     cv = CloudVolume(spec["seg"].replace("middleauth+", ""), use_https=True, progress=False)
     geom = ChunkGeometry.from_cloudvolume(cv)
@@ -337,6 +354,9 @@ class Viewer:
         from ...simulator.render3d import MeshRenderer
 
         spec = self.spec
+        if spec.get("demo"):
+            from .. import demo
+            spec = self.spec = {**spec, **demo.ensure()}
         self.voxel_nm = np.asarray(spec["voxel_nm"], dtype=np.float64)
         self.canonical_nm = float(self.voxel_nm.min())
         self.source = Source(DatasetSpec(em_url=spec["em"], seg_url=spec["seg"],
