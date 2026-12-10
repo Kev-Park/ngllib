@@ -72,6 +72,7 @@ class ViewerRenderer:
         self.timeouts = 0                            # observations returned before they were complete
         self.timeout_kinds: dict[str, int] = {}      # what they were still waiting for
         self.wait_seconds = 0.0                      # time spent waiting for views to complete
+        self.wait_by_kind: dict[str, float] = {}     # seconds until each kind of data was last pending
         self.observations = 0
         self.incomplete = 0                          # observations drawn while something was still loading
 
@@ -162,7 +163,7 @@ class ViewerRenderer:
         hv = self.hv
         if self.wait or self._after_reset:
             t0 = time.monotonic()
-            done = hv.settle(self.reset_timeout if self._after_reset else self.step_timeout)
+            done = self._settle(self.reset_timeout if self._after_reset else self.step_timeout)
             self.wait_seconds += time.monotonic() - t0
             if not done:
                 self.timeouts += 1
@@ -181,6 +182,28 @@ class ViewerRenderer:
         self.incomplete += hv.loading()
         state = S.coerce({k: copy.deepcopy(hv.viewer.state[k]) for k in VIEW_KEYS if k in hv.viewer.state})
         return state, self._frame(panes)
+
+    def _settle(self, timeout: float) -> bool:
+        """`HeadlessViewer.settle`, also adding to `wait_by_kind` how long the
+        view waited for each kind of data (they overlap: tiles and meshes
+        load at the same time)."""
+        hv = self.hv
+        t0 = time.monotonic()
+        last: dict[str, float] = {}
+        while True:
+            hv.render()
+            pend = hv.pending()
+            now = time.monotonic() - t0
+            for k, on in pend.items():
+                if on:
+                    last[k] = now
+            done = not any(pend.values()) and not hv.viewer._dirty
+            if done or now > timeout:
+                break
+            hv.idle()
+        for k, t in last.items():
+            self.wait_by_kind[k] = self.wait_by_kind.get(k, 0.0) + t
+        return done
 
     def _frame(self, panes: dict[str, np.ndarray]) -> np.ndarray:
         H, W, _ = self.layout.frame_shape
