@@ -727,6 +727,7 @@ def main():
             ok = wait(lambda: deleted or "re-added" in page.locator("#toast").inner_text(), 5)
             check("'n' opens add layer", bool(ok), toast=page.locator("#toast").inner_text()[:80])
             # ------------------------------------------------------ touch (Neuroglancer's touch bindings)
+            touch_state = ui().get("state")       # put back afterwards: later checks assume this view
             cdp = page.context.new_cdp_session(page)
 
             def touch(kind, points):
@@ -785,6 +786,10 @@ def main():
                     [(b3["x"] + b3["width"] / 2 + 120, b3["y"] + b3["height"] / 2)])
             ok = wait(lambda: q0 is not None and list(ui()["state"]["projectionOrientation"]) != q0, 5)
             check("touch: one-finger drag rotates the 3D view", bool(ok))
+            if touch_state:
+                app.viewer.post({"t": "cmd", "name": "set_state", "args": {"state": touch_state}})
+                wait(lambda: abs(ui()["crossSectionScale"] - touch_state["crossSectionScale"]) < 1e-6, 10)
+                settle("xy")
             page.keyboard.press("Backslash")
             check("'\\' shows statistics", page.locator("#stats:not(.hidden)").count() == 1
                   and "tiles loading" in page.locator("#stats").inner_text())
