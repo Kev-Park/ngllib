@@ -18,6 +18,8 @@ them arrive; `settle()` waits until the view is complete.
 from __future__ import annotations
 
 import time
+from concurrent.futures import FIRST_COMPLETED
+from concurrent.futures import wait as wait_any
 from typing import Any
 
 import numpy as np
@@ -32,6 +34,7 @@ class HeadlessViewer:
         v._setup()
         self._frames: dict[str, np.ndarray] = {}
         self.ahead_ready = True
+        self._last_ahead = 0.0
         self.seconds = {"handle": 0.0, "poll": 0.0, "slices": 0.0, "3d": 0.0}
         panes = panes or {n: (640, 640) for n in v.layout_panes}
         self.send({"t": "resize", "panes": {n: list(wh) for n, wh in panes.items()}, "scale": scale})
@@ -75,7 +78,8 @@ class HeadlessViewer:
         if now - v._last_prefetch > 0.5:
             v._last_prefetch = now
             v._prefetch_visible()
-        if v._ahead is not None:
+        if v._ahead is not None and now - self._last_ahead >= 0.02:
+            self._last_ahead = now
             self.ahead_ready = v._prefetch_ahead()
         t1 = time.perf_counter()
         self.seconds["poll"] += t1 - t0
@@ -96,7 +100,8 @@ class HeadlessViewer:
         return {n: self._frames[n] for n in names}
 
     def settle(self, timeout: float = 30.0) -> bool:
-        """Draw until the view is complete; False if it was not in time."""
+        """Draw until the view is complete; False if it was not in time.
+        Sleeps on the fetches in flight, so a waiting environment uses no CPU."""
         t0 = time.monotonic()
         while True:
             self.render()
@@ -104,6 +109,18 @@ class HeadlessViewer:
                 return True
             if time.monotonic() - t0 > timeout:
                 return False
+            self.idle()
+
+    def idle(self, timeout: float = 0.05) -> None:
+        """Sleep until a fetch in flight lands (or `timeout`)."""
+        v = self.viewer
+        futs = [*v.tiles._futs.values(), *v._roots_pending.values(), *(f for _, f in v._mesh_futs.values()),
+                *(f for f in v._ahead_roots.values() if f is not True)]
+        if v._edit_fut is not None:
+            futs.append(v._edit_fut[2])
+        if futs:
+            wait_any(futs, timeout=timeout, return_when=FIRST_COMPLETED)
+        else:
             time.sleep(0.002)
 
     def step(self, msgs, *, wait: bool = False, timeout: float = 30.0) -> dict[str, np.ndarray]:

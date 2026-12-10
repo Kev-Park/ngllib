@@ -129,7 +129,7 @@ def settle_timed(hv, timeout: float, waits: dict) -> list[str]:
         stuck = [k for k, on in pend.items() if on]
         if (not stuck and not hv.viewer._dirty) or now > timeout:
             break
-        time.sleep(0.002)
+        hv.idle()
     for k, t in last.items():
         waits[k] = waits.get(k, 0.0) + t
     return stuck if now > timeout else []
@@ -141,8 +141,9 @@ def run(args) -> dict:
     w, h, panes = panes_of(args)
     bank = json.load(open(args.bank)) if args.bank else None
     t0 = time.monotonic()
+    state = {"settings": {"segmentation": {"meshResolution": "coarse"}}} if args.coarse_meshes else None
     hv = HeadlessViewer(args.dataset, panes=panes, scale=args.scale, layout=args.layout,
-                        fetch_workers=args.fetch_workers)
+                        fetch_workers=args.fetch_workers, state=state)
     setup_s = time.monotonic() - t0
     t0 = time.monotonic()
     first_ok = hv.settle(180)
@@ -191,8 +192,8 @@ def run(args) -> dict:
         for _ in range(args.steps):
             kind, msgs = make_action(rng, w, h, has_3d)
             t0 = time.perf_counter()
+            hv.send(*msgs)
             if args.wait:
-                hv.send(*msgs)
                 left = settle_timed(hv, args.step_timeout, step_waits)
                 if left:
                     key = kind + ":" + "+".join(left)
@@ -208,7 +209,8 @@ def run(args) -> dict:
     out = {
         "dataset": args.dataset, "layout": args.layout, "css": [w, h], "scale": args.scale, "obs": shapes,
         "wait": bool(args.wait), "roam": args.roam, "fetch_workers": v._fetch_workers,
-        "bank": len(bank) if bank else 0, "ahead": bool(args.ahead),
+        "bank": len(bank) if bank else 0, "ahead": bool(args.ahead), "coarse_meshes": bool(args.coarse_meshes),
+        "cache": bool(os.environ.get("NGL_APP_CACHE_DIR")),
         "ahead_ready_fraction": round(ahead_ready / max(1, args.episodes - 1), 2) if args.ahead else None,
         "by_action_mean_ms": {k: round(float(np.mean(t)), 1) for k, t in sorted(kinds.items())},
         "step_wait_ms_per_step": {k: round(1000 * t / n, 2) for k, t in sorted(step_waits.items())},
@@ -251,6 +253,8 @@ def run_many(args) -> dict:
             cmd.append("--wait")
         if args.ahead:
             cmd.append("--ahead")
+        if args.coarse_meshes:
+            cmd.append("--coarse-meshes")
         procs.append(subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
     results, failed = [], 0
     for i, p in enumerate(procs):
@@ -269,7 +273,8 @@ def run_many(args) -> dict:
         "procs": args.procs, "failed": failed, "gpus": len(gpus), "wall_s": round(wall, 1),
         "dataset": results[0]["dataset"], "obs": results[0]["obs"], "wait": results[0]["wait"],
         "roam": results[0]["roam"], "fetch_workers": results[0]["fetch_workers"],
-        "bank": results[0]["bank"], "ahead": results[0]["ahead"],
+        "bank": results[0]["bank"], "ahead": results[0]["ahead"], "coarse_meshes": results[0]["coarse_meshes"],
+        "cache": results[0]["cache"],
         "ahead_ready_fraction": med("ahead_ready_fraction") if results[0]["ahead"] else None,
         "step_wait_ms_per_step": {k: round(float(np.mean([r["step_wait_ms_per_step"].get(k, 0) for r in results])), 2)
                                   for k in sorted({k for r in results for k in r["step_wait_ms_per_step"]})},
@@ -309,6 +314,7 @@ def main() -> None:
     ap.add_argument("--bank-size", type=int, default=40)
     ap.add_argument("--bank", default=None, help="episode starts from --build-bank")
     ap.add_argument("--ahead", action="store_true", help="load the next episode while the current one runs")
+    ap.add_argument("--coarse-meshes", action="store_true", help="the Rendering tab's Resolution (mesh): coarse")
     args = ap.parse_args()
     if args.build_bank:
         out = build_bank(args)

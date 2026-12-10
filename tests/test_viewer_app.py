@@ -423,3 +423,29 @@ def test_an_owner_left_out_at_the_cap_is_listed_as_starved():
     assert cache.pending() == 1 and cache.starved == {"xz"}
     cache.want(xz, "xz")
     assert cache.pending() == 2 and not cache.starved
+
+
+def test_disk_cache_is_off_by_default_and_round_trips(tmp_path, monkeypatch):
+    from ngllib.proofread.app import cache
+
+    monkeypatch.delenv("NGL_APP_CACHE_DIR", raising=False)
+    assert cache.path("tiles", "u", 0, "xy") is None and cache.load(None) is None
+    cache.save(None, a=np.zeros(2))                       # a no-op
+    monkeypatch.setenv("NGL_APP_CACHE_DIR", str(tmp_path))
+    p = cache.path("tiles", "u", 0, "xy", 12, "3_4")
+    assert cache.load(p) is None
+    cache.save(p, compressed=True, pal=np.arange(3, dtype=np.uint64), idx=np.ones((2, 2), np.uint16))
+    got = cache.load(p)
+    assert got["pal"].tolist() == [0, 1, 2] and got["idx"].dtype == np.uint16
+    assert not [f for f in tmp_path.rglob("*.tmp")]
+    assert cache.path("tiles", "other", 0, "xy", 12, "3_4") != p      # keyed by source
+
+
+def test_a_cached_tile_needs_no_volume(tmp_path, monkeypatch):
+    from ngllib.proofread.app import cache
+
+    monkeypatch.setenv("NGL_APP_CACHE_DIR", str(tmp_path))
+    tile = np.arange(16, dtype=np.uint8).reshape(4, 4)
+    cache.save(cache.path("tiles", "image:nowhere://x", 0, "xy", 7, "1_2_4x4"), a=tile)
+    got = slices.fetch_tile("nowhere://x", "image", 0, "xy", 7, 1, 2, (4, 4))
+    assert np.array_equal(got, tile)

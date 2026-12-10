@@ -24,6 +24,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import cache
+
 TILE = 256                        # in-plane tile edge, voxels of the tile's mip
 AXES = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (2, 1, 0)}   # (u, v, w): screen right, screen down, normal
 
@@ -82,6 +84,10 @@ def fetch_tile(url: str, kind: str, mip: int, axis: str, w: int, tu: int, tv: in
     lo[u], hi[u] = tu * shape[0], (tu + 1) * shape[0]
     lo[v], hi[v] = tv * shape[1], (tv + 1) * shape[1]
     lo[wa], hi[wa] = w, w + 1
+    path = cache.path("tiles", f"{kind}:{url}", mip, axis, w, f"{tu}_{tv}_{shape[0]}x{shape[1]}")
+    got = cache.load(path)
+    if got is not None:
+        return got["a"] if kind == "image" else (got["pal"], got["idx"])
     vol = _volume(url, kind, mip)
     arr = np.asarray(vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]])[..., 0]
     arr = np.squeeze(arr, axis=wa)                    # (u|v ordered by xyz)
@@ -91,10 +97,13 @@ def fetch_tile(url: str, kind: str, mip: int, axis: str, w: int, tu: int, tv: in
     if kind == "image":
         if arr.dtype != np.uint8:
             arr = np.clip(arr, 0, 255).astype(np.uint8)
+        cache.save(path, a=arr)
         return arr
     pal, inv = np.unique(arr, return_inverse=True)
     idx = inv.reshape(arr.shape).astype(np.uint16 if pal.size <= 65536 else np.uint32)
-    return pal.astype(np.uint64), idx
+    pal = pal.astype(np.uint64)
+    cache.save(path, compressed=True, pal=pal, idx=idx)
+    return pal, idx
 
 
 def warm_worker(url_kinds) -> bool:

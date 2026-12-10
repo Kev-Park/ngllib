@@ -692,3 +692,14 @@ def test_unknown_synthetic_id_has_no_mesh_parts():
     e = edits()
     assert e.mesh_parts(SYNTHETIC_BASE + 12345) == {"roots": [], "l2": []}
     assert e.mesh_parts(R1) == {"roots": [R1], "l2": []}
+
+
+def test_seeded_base_roots_need_no_request():
+    class NoGraph:
+        def roots(self, *a, **k):
+            raise AssertionError("asked the graph")
+
+    e = LocalEdits(NoGraph(), ChunkGeometry((64, 64, 8), (0, 0, 0), {1: 8, 2: 8, 10: 1}, (4, 4, 40)))
+    assert not e.resolvable([5, 6])
+    e.seed_base([5, 6], [50, 60])
+    assert e.resolvable([5, 6]) and e.resolve([5, 6, 0]).tolist() == [50, 60, 0]

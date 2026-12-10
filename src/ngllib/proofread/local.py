@@ -131,6 +131,14 @@ class LocalEdits:
     def base_roots(self, svids) -> np.ndarray:
         return self._lookup(self._base, svids)
 
+    def seed_base(self, svids, roots) -> None:
+        """Base roots already known for this timestamp (a cache of an earlier
+        `base_roots`), so mapping them needs no request."""
+        sv = np.asarray(svids, dtype=np.uint64).reshape(-1)
+        rt = np.asarray(roots, dtype=np.uint64).reshape(-1)
+        with self._lock:
+            self._base.update(zip(sv.tolist(), rt.tolist()))
+
     def _l2_of(self, svids) -> np.ndarray:
         return self._lookup(self._l2, svids, stop_layer=2)
 
