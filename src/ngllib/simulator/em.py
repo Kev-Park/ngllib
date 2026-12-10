@@ -635,7 +635,8 @@ class FragmentStore:
             return None
         return np.asarray(mesh.vertices, dtype="f4"), np.asarray(mesh.faces, dtype="i4")
 
-    def get(self, l2_ids) -> tuple[np.ndarray, np.ndarray]:
+    def get_each(self, l2_ids) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+        """{node: (vertices, faces)} for the nodes that have a fragment."""
         from concurrent.futures import ThreadPoolExecutor
 
         ids = [int(i) for i in l2_ids]
@@ -646,6 +647,11 @@ class FragmentStore:
                     if got is not None:
                         self._cache[i] = got
                         self._bytes += got[0].nbytes + got[1].nbytes
+        return {i: self._cache[i] for i in ids if i in self._cache}
+
+    def get(self, l2_ids) -> tuple[np.ndarray, np.ndarray]:
+        ids = [int(i) for i in l2_ids]
+        self.get_each(ids)
         parts = [self._cache[i] for i in ids if i in self._cache]
         for i in ids:
             if i in self._cache:

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import cache
+from .. import cache
 
 TILE = 256                        # in-plane tile edge, voxels of the tile's mip
 AXES = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (2, 1, 0)}   # (u, v, w): screen right, screen down, normal

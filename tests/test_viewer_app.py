@@ -426,7 +426,7 @@ def test_an_owner_left_out_at_the_cap_is_listed_as_starved():
 
 
 def test_disk_cache_is_off_by_default_and_round_trips(tmp_path, monkeypatch):
-    from ngllib.proofread.app import cache
+    from ngllib.proofread import cache
 
     monkeypatch.delenv("NGL_APP_CACHE_DIR", raising=False)
     assert cache.path("tiles", "u", 0, "xy") is None and cache.load(None) is None
@@ -442,7 +442,7 @@ def test_disk_cache_is_off_by_default_and_round_trips(tmp_path, monkeypatch):
 
 
 def test_a_cached_tile_needs_no_volume(tmp_path, monkeypatch):
-    from ngllib.proofread.app import cache
+    from ngllib.proofread import cache
 
     monkeypatch.setenv("NGL_APP_CACHE_DIR", str(tmp_path))
     tile = np.arange(16, dtype=np.uint8).reshape(4, 4)

@@ -45,7 +45,7 @@ from ...dataset import DatasetSpec
 from ...simulator.colors import segment_colors
 from ..chunkedgraph import EditError
 from ..session import Pick, ProofreadingSession, apply_edit
-from . import cache
+from .. import cache
 from .slices import AXES, TileCache, read_scales, tile_shape
 
 logger = logging.getLogger(__name__)
@@ -291,6 +291,9 @@ def make_edits(spec: dict[str, Any], mode: str, token: str | None = None):
         from .. import demo
         return LocalEdits(demo.DemoGraph.load(spec["graph_tables"]), demo.GEOM)
     graph = ChunkedGraph.from_source(spec["seg"], token, allow_writes=remote)
+    if cache.root() is not None and not remote:
+        from ..cached_graph import CachedGraph
+        graph = CachedGraph(graph, spec["seg"], frozen=bool(spec.get("frozen")))
     cv = CloudVolume(spec["seg"].replace("middleauth+", ""), use_https=True, progress=False)
     geom = ChunkGeometry.from_cloudvolume(cv)
     return RemoteEdits(graph, geom) if remote else LocalEdits(graph, geom)
@@ -392,7 +395,7 @@ class Viewer:
         self.session = ProofreadingSession(self.edits)
         self._edit_pool = ThreadPoolExecutor(1, thread_name_prefix="viewer-edit")
         self._edit_fut = None
-        self._io_pool = ThreadPoolExecutor(8, thread_name_prefix="viewer-io")
+        self._io_pool = ThreadPoolExecutor(2, thread_name_prefix="viewer-io")
         self._pick_em = None
 
         st = {"position": [0.0, 0.0, 0.0], "crossSectionScale": 1.0, "projectionScale": 20000.0,
@@ -1606,7 +1609,7 @@ class Viewer:
                 if self.edits.resolvable(data[0]):
                     self._ahead_roots[k] = True
                     continue
-                fut = self._ahead_roots[k] = self._map_async(k, data[0])
+                fut = self._ahead_roots[k] = self.edits.resolve_async(data[0])
             if fut.done():
                 self._ahead_roots[k] = True
             else:
@@ -1623,8 +1626,6 @@ class Viewer:
             self._submit_mesh(mid)
 
     def _submit_mesh(self, mid: str, force: bool = False) -> None:
-        from ...simulator.em import worker_mesh_parts
-
         if self.gl is None or mid in self._mesh_futs:
             return
         coarse_only = self.state["settings"]["segmentation"].get("meshResolution") == "coarse"
@@ -1637,7 +1638,8 @@ class Viewer:
             parts = self.edits.mesh_parts(sid)
             if not parts["roots"] and not parts["l2"]:
                 return
-            fut = self._mesh_pool.submit(worker_mesh_parts, self.source, parts["roots"], parts["l2"], 0)
+            bundles = self.edits.fragment_bundles(sid) if hasattr(self.edits, "fragment_bundles") else []
+            fut = self._mesh_pool.submit(cache.cached_mesh_parts, self.source, parts["roots"], parts["l2"], 0, bundles)
             self._mesh_futs[mid] = (0, fut)
             return
         lod = 1 if coarse_only or mid not in self._mesh_coarse else 0
@@ -1755,7 +1757,7 @@ class Viewer:
             if not self.edits.resolvable(pal):
                 # Never wait on the graph server in a frame: draw the tile
                 # untinted until its mapping lands (_poll re-renders then).
-                self._roots_pending[key] = self._map_async(key, pal)
+                self._roots_pending[key] = self.edits.resolve_async(pal)
                 return None
             if len(self._tile_roots) > 20000:
                 self._tile_roots.clear()
@@ -1809,30 +1811,6 @@ class Viewer:
         if cfg["hideSegmentZero"]:
             alpha[roots == 0] = 0
         return rgb, alpha
-
-    def _map_async(self, key, pal: np.ndarray):
-        """Map a segmentation tile's supervoxels off the frame. Where the
-        base graph cannot change (a frozen release, or a fixed timestamp) the
-        mapping is kept in the disk cache, so a tile seen before by any
-        process needs no request."""
-        edits = self.edits
-        path = None
-        ts = getattr(edits, "timestamp", None)
-        if hasattr(edits, "seed_base") and (self.spec.get("frozen") or ts is not None):
-            layer, mip, axis, w, tu, tv, shape = key
-            path = cache.path("roots", f"{self.spec['seg']}@{ts}", mip, axis, w, f"{tu}_{tv}_{shape[0]}x{shape[1]}")
-        if path is None:
-            return edits.resolve_async(pal)
-
-        def job():
-            got = cache.load(path)
-            if got is not None and got["roots"].shape == pal.shape:
-                edits.seed_base(pal, got["roots"])
-                return
-            edits.resolve(pal)
-            if getattr(edits, "timestamp", None) == ts:
-                cache.save(path, roots=edits.base_roots(pal))
-        return self._io_pool.submit(job)
 
     # ------------------------------------------------------------------ rotated cross-sections
 

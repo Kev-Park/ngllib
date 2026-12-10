@@ -131,14 +131,6 @@ class LocalEdits:
     def base_roots(self, svids) -> np.ndarray:
         return self._lookup(self._base, svids)
 
-    def seed_base(self, svids, roots) -> None:
-        """Base roots already known for this timestamp (a cache of an earlier
-        `base_roots`), so mapping them needs no request."""
-        sv = np.asarray(svids, dtype=np.uint64).reshape(-1)
-        rt = np.asarray(roots, dtype=np.uint64).reshape(-1)
-        with self._lock:
-            self._base.update(zip(sv.tolist(), rt.tolist()))
-
     def _l2_of(self, svids) -> np.ndarray:
         return self._lookup(self._l2, svids, stop_layer=2)
 
@@ -257,6 +249,17 @@ class LocalEdits:
                 if best == int(segment_id):
                     l2.add(p)
         return {"roots": roots, "l2": sorted(l2)}
+
+    def fragment_bundles(self, segment_id: int) -> list[tuple[int, list[int]]]:
+        """(base root, every level-2 node of it) for the roots this segment
+        holds level-2 nodes of -- how a mesh cache groups their fragments.
+        Only roots whose level-2 graph is already loaded (a split loads it)."""
+        seg = self._segments.get(int(segment_id))
+        if seg is None or not any(k != "root" for k, _ in seg.nodes):
+            return []
+        with self._lock:
+            return [(int(r), [int(x) for x in self._l2_graphs[r][0]])
+                    for r in sorted(seg.base_roots) if r in self._l2_graphs]
 
     # ------------------------------------------------------------------ prefetch
 
