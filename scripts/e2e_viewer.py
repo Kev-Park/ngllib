@@ -849,7 +849,7 @@ def main():
         # shifted by the mouse delta better than unshifted.
         settle("xy")
         row = """(() => { const c = window.__viewer.panes['xy'].canvas;
-            const d = c.getContext('2d').getImageData(0, Math.floor(c.height / 2), c.width, 1).data;
+            const d = c.getContext('2d').getImageData(0, Math.floor(c.height / 4), c.width, 1).data;   // not the crosshair's row
             const g = []; for (let i = 0; i < d.length; i += 4) g.push(d[i]); return g; })()"""
         page.mouse.move(cx, cy)             # the hover highlight this causes is in both rows
         settle("xy")
