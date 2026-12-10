@@ -1,14 +1,15 @@
 # The proofreading viewer on the machines proofreaders use: Linux (Mesa
 # software GL, as on a laptop without a GPU driver), Windows and macOS.
-# Unit tests, an offscreen GL smoke test, and an app smoke test (server, page,
-# WebSocket, engine startup). No CAVE token here, so FlyWire datasets are
-# expected to answer with a clear token error rather than frames.
+# Unit tests, an offscreen GL smoke test, an app smoke test (server, page,
+# WebSocket, engine startup) and the full end-to-end browser test on the
+# offline demo dataset. No CAVE token here: FlyWire data is tested on the
+# cluster (scripts/e2e_viewer.slurm).
 name: viewer-portability
 
 on:
   push:
     branches: [proofreading]
-    paths: ["src/**", "scripts/*_smoke.py", "tests/**", "pyproject.toml", ".github/workflows/viewer-portability.yml"]
+    paths: ["src/**", "scripts/*_smoke.py", "scripts/e2e_viewer.py", "tests/**", "pyproject.toml", ".github/workflows/viewer-portability.yml"]
   workflow_dispatch:
 
 jobs:
@@ -41,3 +42,17 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then python scripts/gl_smoke.py; else python scripts/gl_smoke.py --require; fi
       - name: App smoke
         run: python scripts/app_smoke.py --timeout 150
+      - name: Browser (Playwright Chromium)
+        shell: bash
+        run: |
+          python -m pip install playwright
+          if [ "$RUNNER_OS" = "Linux" ]; then python -m playwright install --with-deps chromium; else python -m playwright install chromium; fi
+      - name: End-to-end on the offline demo (every button, key and gesture the cluster run covers)
+        run: python scripts/e2e_viewer.py --out e2e_out --dataset demo
+      - name: Keep the e2e screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.os }}
+          path: e2e_out
+          if-no-files-found: ignore

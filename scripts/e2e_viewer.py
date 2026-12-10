@@ -883,6 +883,8 @@ def main():
         json.dump(RESULTS, f, indent=1, default=str)
     n_ok = sum(r["ok"] for r in RESULTS)
     print(f"== {n_ok}/{len(RESULTS)} passed", flush=True)
+    if n_ok < len(RESULTS):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

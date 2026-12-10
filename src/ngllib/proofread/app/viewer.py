@@ -90,7 +90,7 @@ DATASETS: dict[str, dict[str, Any]] = {
         "voxel_nm": (4.0, 4.0, 40.0),
         "em_min_mip": 0,
         "writable": False,
-        "start": {"position": [256.0, 256.0, 12.0], "crossSectionScale": 1.0,
+        "start": {"position": [256.0, 256.0, 12.0], "crossSectionScale": 0.5,
                   "projectionScale": 3000.0, "segments": [str((10 << 56) | 1)]},
     },
 }
