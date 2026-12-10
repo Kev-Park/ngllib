@@ -104,6 +104,7 @@ def test_tile_cache_caps_inflight_and_evicts():
 
 def bare_viewer():
     v = Viewer.__new__(Viewer)
+    v._missing = {}
     v.voxel_nm = np.array([4.0, 4.0, 40.0])
     v.canonical_nm = 4.0
     v.state = {"position": [1000.5, 2000.5, 30.5], "crossSectionScale": 1.7,
@@ -379,3 +380,25 @@ def test_slow_panes_are_held_back_only_while_input_drives_another():
     v._last_input = now - 1.0                              # input paused: everything catches up
     v._input_pane = "xy"
     assert not any(v._defer(n, now) for n in v.panes)
+
+
+def test_a_pane_never_cancels_another_panes_queued_tiles():
+    from concurrent.futures import Future
+
+    class QueuedPool:                      # every fetch stays queued, so cancel() succeeds
+        def submit(self, fn, *args):
+            return Future()
+
+    cache = slices.TileCache(QueuedPool(), {"image": ("u", "image")}, max_inflight=8)
+    xy = [("image", 0, "xy", 0, i, 0, (2, 2)) for i in range(2)]
+    xz = [("image", 0, "xz", 0, i, 0, (2, 2)) for i in range(2)]
+    cache.want(xy, "xy")
+    cache.want(xz, "xz")                   # another pane draws: xy's tiles stay in flight
+    assert cache.pending() == 4
+    cache.want(xy[:1], "xy")               # xy moved on: only its own stale tile goes
+    assert cache.pending() == 3 and xy[1] not in cache._futs
+    cache.want(xy[:1], "xz")               # shared by both panes: xz's others go, the shared one stays
+    cache.want([], "xy")
+    assert list(cache._futs) == [xy[0]]
+    cache.want([], "xz")
+    assert cache.pending() == 0

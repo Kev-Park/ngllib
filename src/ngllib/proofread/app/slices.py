@@ -129,10 +129,14 @@ def read_scales(url: str, kind: str) -> list[Scale]:
 class TileCache:
     """Requested tiles in flight on the pool, landed tiles in a byte LRU.
 
-    `want(keys)` is called every frame with the tiles the view needs, most
-    important first: tiles no longer wanted are cancelled if not started, and
-    new ones submitted up to the in-flight cap, so a fast scroll through
-    sections never queues a backlog of stale fetches.
+    `want(keys, owner)` is called every frame a pane is drawn with the tiles
+    it needs, most important first: tiles that owner no longer wants are
+    cancelled if not started (and no other pane wants them), and new ones
+    submitted up to the in-flight cap, so a fast scroll through sections
+    never queues a backlog of stale fetches. Ownership matters: a pane is
+    redrawn only when something of its own changes, so one pane cancelling
+    another's queued tiles would leave that pane waiting for tiles nobody
+    is fetching.
     """
 
     def __init__(self, pool, layers: dict[str, tuple[str, str]], *,
@@ -141,6 +145,7 @@ class TileCache:
         self._layers = layers                     # name -> (url, kind)
         self._tiles: OrderedDict = OrderedDict()
         self._futs: dict = {}
+        self._owners: dict = {}                   # in-flight key -> the panes that want it
         self._bytes = 0
         self._budget = budget_bytes
         self._cap = max_inflight
@@ -165,25 +170,32 @@ class TileCache:
     def pending(self) -> int:
         return len(self._futs)
 
-    def want(self, keys) -> None:
+    def want(self, keys, owner=None) -> None:
         wanted = set(keys)
-        for k in [k for k, f in self._futs.items() if k not in wanted]:
-            if self._futs[k].cancel():
-                del self._futs[k]
+        for k in [k for k in self._futs if k not in wanted]:
+            owners = self._owners[k]
+            owners.discard(owner)
+            if not owners and self._futs[k].cancel():
+                del self._futs[k], self._owners[k]
         for key in keys:
+            if key in self._tiles:
+                continue
+            if key in self._futs:
+                self._owners[key].add(owner)
+                continue
             if len(self._futs) >= self._cap:
-                break
-            if key in self._tiles or key in self._futs:
                 continue
             layer, mip, axis, w, tu, tv, shape = key
             url, kind = self._layers[layer]
             self._futs[key] = self._pool.submit(fetch_tile, url, kind, mip, axis, w, tu, tv, shape)
+            self._owners[key] = {owner}
 
     def poll(self) -> list:
         """Move finished fetches into the cache; the keys that landed."""
         landed = []
         for key in [k for k, f in self._futs.items() if f.done()]:
             fut = self._futs.pop(key)
+            self._owners.pop(key, None)
             if fut.cancelled():
                 continue
             try:
@@ -204,5 +216,6 @@ class TileCache:
         for f in self._futs.values():
             f.cancel()
         self._futs.clear()
+        self._owners.clear()
         self._tiles.clear()
         self._bytes = 0

@@ -426,6 +426,7 @@ class Viewer:
         self._selected_annotation = None  # Ctrl+right-click
         self._prefetch_key = None
         self._view_pals = {}             # slice pane -> {tile key: palette} drawn last frame
+        self._missing: dict = {}         # (pane, layer) -> tiles of the view not loaded yet
         self._preview = None             # (points key, edits version, sides fn, per-tile cache)
         self.perf: dict[str, float] = {}
         self.deleted_layers: list[str] = []
@@ -443,6 +444,27 @@ class Viewer:
             self._emit("ui", {"error": self.error})
             return
         self.ready.set()
+        try:
+            self._loop()
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        """Release the worker processes and the GL context. Call it on the
+        thread that ran `_setup` (the GL context belongs to it)."""
+        for name in ("_tile_pool", "_mesh_pool", "_edit_pool", "_io_pool"):
+            pool = getattr(self, name, None)
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+                setattr(self, name, None)
+        if getattr(self, "gl", None) is not None:
+            try:
+                self.gl.close()
+            except Exception:  # noqa: BLE001 - the process may be exiting
+                logger.debug("GL close failed", exc_info=True)
+            self.gl = None
+
+    def _loop(self) -> None:
         frame_interval = 1 / 60
         last_frame = 0.0
         while self._running:
@@ -1791,7 +1813,7 @@ class Viewer:
             self._oblique_layer("image", pane, world, wants, put_image)
         base = _dim(gray, cfg["image"]["opacity"])
         if not cfg["segmentation"]["visible"]:
-            self.tiles.want(wants)
+            self.tiles.want(wants, pane.name)
             return np.repeat(base.reshape(H, W, 1), 3, axis=2)
         pals = self._view_pals[pane.name] = {}
         gidx = np.zeros(H * W, dtype=np.int32)
@@ -1809,7 +1831,7 @@ class Viewer:
             alphas.append(alpha)
             count[0] += len(alpha)
         self._oblique_layer("segmentation", pane, world, wants, put_seg)
-        self.tiles.want(wants)
+        self.tiles.want(wants, pane.name)
         return _blend(base, gidx, premul, alphas).reshape(H, W, 3)
 
     def _compose_slice(self, pane: Pane) -> np.ndarray:
@@ -1829,7 +1851,7 @@ class Viewer:
                                  (rr, cc), data[np.ix_(lv, lu)]))
         base = _dim(gray, cfg["image"]["opacity"])
         if not cfg["segmentation"]["visible"]:
-            self.tiles.want(wants + prefetch)
+            self.tiles.want(wants + prefetch, pane.name)
             return np.repeat(base[..., None], 3, axis=2)
         # Each pixel keeps the palette entry of the finest tile drawn over it
         # (coarse tiles go first); one blend at the end, so a coarse tile
@@ -1853,7 +1875,7 @@ class Viewer:
             alphas.append(alpha)
             count[0] += len(alpha)
         self._draw_layer("segmentation", pane, pos, W, H, wants, prefetch, put, pass_key=True)
-        self.tiles.want(wants + prefetch)
+        self.tiles.want(wants + prefetch, pane.name)
         return _blend(base, gidx, premul, alphas)
 
     def _draw_layer(self, layer, pane, pos, W, H, wants, prefetch, put, pass_key=False) -> None:
@@ -1861,6 +1883,7 @@ class Viewer:
         level = self._level(layer, pane)
         plan, _ = self._plan(layer, level, pane, pos, W, H)
         missing = [p for p in plan if not self.tiles.has(p[0])]
+        self._missing[(pane.name, layer)] = len(missing)
         levels = [(level, plan)]
         if missing:
             # Coarser scales fill in under the missing tiles, as Neuroglancer

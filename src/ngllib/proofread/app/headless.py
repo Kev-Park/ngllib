@@ -1,0 +1,102 @@
+"""The viewer engine without a browser or a server, stepped by the caller.
+
+The same state, tools, bindings and pixels a proofreader gets, for agents
+(one observation per action) and for benchmarks. Messages are the client's:
+
+    hv = HeadlessViewer("public", panes={"xy": (640, 640), "3d": (640, 640)}, scale=0.5)
+    obs = hv.step([{"t": "wheel", "pane": "xy", "x": 320, "y": 320, "dy": 100}])
+    obs["xy"]          # (320, 320, 3) uint8: the 640 CSS px view at half resolution
+
+`scale` is the browser's device pixel ratio: it sets the resolution of the
+frames, not what they show, so an agent can see a proofreader's field of view
+in fewer pixels. Mouse coordinates stay in CSS pixels.
+
+Frames are drawn from the tiles and meshes loaded so far, as a person sees
+them arrive; `settle()` waits until the view is complete.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import numpy as np
+
+from .viewer import Viewer
+
+
+class HeadlessViewer:
+    def __init__(self, dataset: str = "public", *, panes: dict[str, tuple[int, int]] | None = None,
+                 scale: float = 1.0, layout: str = "xy-3d", state: dict[str, Any] | None = None, **kwargs):
+        self.viewer = v = Viewer(dataset=dataset, state={"layout": layout, **(state or {})}, **kwargs)
+        v._setup()
+        self._frames: dict[str, np.ndarray] = {}
+        self.seconds = {"handle": 0.0, "poll": 0.0, "slices": 0.0, "3d": 0.0}
+        panes = panes or {n: (640, 640) for n in v.layout_panes}
+        self.send({"t": "resize", "panes": {n: list(wh) for n, wh in panes.items()}, "scale": scale})
+
+    def send(self, *msgs: dict[str, Any]) -> None:
+        t0 = time.perf_counter()
+        for m in msgs:
+            self.viewer._handle(m)
+        self.seconds["handle"] += time.perf_counter() - t0
+
+    def loading(self) -> bool:
+        """Whether the view still lacks tiles, segment colours, meshes or an
+        edit's result (tiles fetched ahead of the view do not count)."""
+        v = self.viewer
+        return bool(any(v._missing.get((n, layer)) for n in v.layout_panes for layer in ("image", "segmentation"))
+                    or v._roots_pending or v._mesh_futs or v._edit_fut is not None)
+
+    def render(self) -> dict[str, np.ndarray]:
+        """Every pane of the layout, (H, W, 3) uint8. Only panes whose content
+        changed are redrawn. The arrays are the engine's: copy to keep one."""
+        v = self.viewer
+        t0 = time.perf_counter()
+        v._poll()
+        now = time.monotonic()
+        v._commit_history(now)
+        if now - v._last_prefetch > 0.5:
+            v._last_prefetch = now
+            v._prefetch_visible()
+        t1 = time.perf_counter()
+        self.seconds["poll"] += t1 - t0
+        names = v.layout_panes
+        for name in [n for n in names if n != "3d"] + [n for n in names if n == "3d"]:
+            if name not in v._dirty and name in self._frames:
+                continue
+            pane = v.panes[name]
+            t = time.perf_counter()
+            if pane.axis is not None:
+                pane.slice_rgb = v._compose_slice(pane)
+                self._frames[name] = v._overlay_slice(pane, pane.slice_rgb)
+                self.seconds["slices"] += time.perf_counter() - t
+            else:
+                self._frames[name] = v._render_3d(pane)
+                self.seconds["3d"] += time.perf_counter() - t
+        v._dirty.clear()
+        return {n: self._frames[n] for n in names}
+
+    def settle(self, timeout: float = 30.0) -> bool:
+        """Draw until the view is complete; False if it was not in time."""
+        t0 = time.monotonic()
+        while True:
+            self.render()
+            if not self.loading() and not self.viewer._dirty:
+                return True
+            if time.monotonic() - t0 > timeout:
+                return False
+            time.sleep(0.002)
+
+    def step(self, msgs, *, wait: bool = False, timeout: float = 30.0) -> dict[str, np.ndarray]:
+        """Apply one action's messages and draw. `wait` holds the frame until
+        the view is complete, so the observation does not depend on timing."""
+        self.send(*msgs)
+        if wait:
+            self.settle(timeout)
+        return self.render()
+
+    def close(self) -> None:
+        self.viewer.close()
+        if self.viewer.recorder is not None:
+            self.viewer.recorder.close()
