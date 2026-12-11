@@ -706,3 +706,14 @@ def test_roots_map_without_supervoxels_until_a_split():
     assert e.has_splits()                                   # pieces of one root: supervoxels decide now
     e.undo()
     assert not e.has_splits()
+
+
+def test_reset_bounds_the_read_caches():
+    e = edits()
+    e.resolve(list(S.values()))
+    n = e.cached_entries()
+    assert n > 1
+    e.reset(max_cached=10 ** 9)
+    assert e.cached_entries() == n                          # under the bound: kept (the base graph is fixed)
+    e.reset(max_cached=1)
+    assert e.cached_entries() <= 1 and e.resolve([S[1]]).tolist() == [R1]     # dropped, and read again on demand

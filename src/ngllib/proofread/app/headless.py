@@ -40,6 +40,7 @@ class HeadlessViewer:
         self._frames: dict[str, np.ndarray] = {}
         self.ahead_ready = True
         self.errors = 0
+        self.max_cached_graph = 2_000_000     # read-cache entries the edits keep across episodes
         self._last_ahead = 0.0
         self.seconds = {"handle": 0.0, "poll": 0.0, "slices": 0.0, "3d": 0.0}
         panes = panes or {n: (640, 640) for n in v.layout_panes}
@@ -70,7 +71,9 @@ class HeadlessViewer:
             v._edit_fut = None
             v._busy = None
         if hasattr(v.edits, "reset"):
-            v.edits.reset()
+            v.edits.reset(max_cached=self.max_cached_graph)
+        if len(v._tile_roots) > 4000:
+            v._tile_roots.clear()
         v.session = ProofreadingSession(v.edits)
         v._tool = v._drag = v._preview = None
         v._history.clear()

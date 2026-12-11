@@ -99,11 +99,22 @@ class LocalEdits:
         self._undo: list[_Op] = []
         self._redo: list[_Op] = []
 
-    def reset(self) -> None:
-        """Drop every edit (lookup caches stay: the base graph is fixed)."""
+    def reset(self, max_cached: int | None = None) -> None:
+        """Drop every edit. The lookup caches stay (the base graph is fixed),
+        unless they hold more than `max_cached` entries: they only ever grow,
+        by a neuron's whole level-2 graph for each segment touched, and an
+        agent resets thousands of times in one process."""
         with self._lock:
             self._clear_edits()
+            if max_cached is not None and self.cached_entries() > max_cached:
+                self._clear_reads()
             self.version += 1
+
+    def cached_entries(self) -> int:
+        """Entries held by the read caches (supervoxel and level-2 maps, graphs)."""
+        return (len(self._base) + len(self._l2) + len(self._l2_root) + len(self._affinity)
+                + sum(len(a) + len(b) for a, b in self._l2_graphs.values())
+                + sum(len(a) + len(b) for a, b in self._chunk_detail.values()))
 
     def set_timestamp(self, timestamp: float | None) -> None:
         """View (and edit) the segmentation as of `timestamp` (None = latest).
