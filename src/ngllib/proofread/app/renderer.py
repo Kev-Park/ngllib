@@ -60,7 +60,7 @@ class ViewerRenderer:
                  right_pane: bool = True, dataset: str = "public", wait: bool = True,
                  step_timeout: float = 15.0, reset_timeout: float = 60.0,
                  coarse_meshes: bool = True, fetch_workers: int = 2, tile_budget_mb: int = 128,
-                 static_roots: bool = True, prefetch_edits: bool = True):
+                 static_roots: bool = True, prefetch_edits: bool = True, start_timeout: float = 300.0):
         self.layout = PaneLayout(window_size=window_size, capture_scale=capture_scale,
                                  image_size=image_size, left_pane=left_pane, right_pane=right_pane)
         if dataset not in DATASETS:
@@ -77,6 +77,7 @@ class ViewerRenderer:
         self._tile_budget_mb = int(tile_budget_mb)
         self._static_roots = bool(static_roots)
         self._prefetch_edits = bool(prefetch_edits)
+        self.start_timeout = float(start_timeout)
         self.events = EventLog(path_template="")     # replaced by the environment
         self.hv: HeadlessViewer | None = None
         self._after_reset = False
@@ -126,14 +127,25 @@ class ViewerRenderer:
         # passed 300 GB in 18 minutes of training. The workers read the chunk
         # budget from the environment variable when they start.
         os.environ.setdefault("NGL_APP_CHUNK_LRU_MB", "16")
-        try:
-            self.hv = HeadlessViewer(self.dataset_key, panes={"xy": self._pane_css, "3d": self._pane_css},
-                                     scale=self.layout.capture_scale, layout="xy-3d",
-                                     state={"settings": settings}, fetch_workers=self._fetch_workers,
-                                     tile_budget_mb=self._tile_budget_mb, static_roots=self._static_roots,
-                                     prefetch_edits=self._prefetch_edits)
-        except Exception as e:  # noqa: BLE001 - one error type for the environment
-            raise RendererError(f"viewer engine failed to start: {type(e).__name__}: {e}") from e
+        # Starting reads the dataset's description from its servers. They have
+        # short outages (FlyWire's graph server: 502/503 for a few minutes,
+        # twice in one night), and an environment that gives up after seconds
+        # takes its whole runner down with it: keep trying for a few minutes.
+        delay, deadline = 5.0, time.monotonic() + self.start_timeout
+        while True:
+            try:
+                self.hv = HeadlessViewer(self.dataset_key, panes={"xy": self._pane_css, "3d": self._pane_css},
+                                         scale=self.layout.capture_scale, layout="xy-3d",
+                                         state={"settings": settings}, fetch_workers=self._fetch_workers,
+                                         tile_budget_mb=self._tile_budget_mb, static_roots=self._static_roots,
+                                         prefetch_edits=self._prefetch_edits)
+                break
+            except Exception as e:  # noqa: BLE001 - one error type for the environment
+                if time.monotonic() + delay > deadline:
+                    raise RendererError(f"viewer engine failed to start: {type(e).__name__}: {e}") from e
+                logger.warning("viewer engine start failed (%s: %s); retrying in %.0f s", type(e).__name__, e, delay)
+                time.sleep(delay)
+                delay = min(delay * 2, 60.0)
         v = self.hv.viewer
         if v.gl is None:
             raise RendererError(v.gl_error or "viewer engine has no OpenGL context")
