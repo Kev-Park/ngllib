@@ -230,12 +230,14 @@ class MeshRenderer:
         # budget is enforced: over it, the least recently drawn meshes are
         # evicted and their slots' storage given back (see _enforce_budget).
         self._strict = bool(strict_budget)
-        self._free: list[int] = []            # emptied slots (strict_budget only)
+        self._free = []                       # emptied slots (strict_budget only)
         self._slots: list[dict] = []          # created lazily, index = slot id
         # root_id -> (slot id, index count); insertion order is LRU order.
         self._vaos: OrderedDict[str, tuple[int, int]] = OrderedDict()
 
     SLOT_NOMINAL_BYTES = 32 << 20   # budget / this = slot count
+    _strict = False                 # set per instance by strict_budget
+    _free = ()                      # emptied slots; a list once strict_budget frees one
 
     @property
     def _vao_bytes(self) -> int:
@@ -247,7 +249,8 @@ class MeshRenderer:
 
     def _acquire_slot(self) -> int:
         if self._free:
-            return self._free.pop()
+            *self._free, sid = self._free
+            return sid
         if len(self._slots) < self._n_slots:
             vbo = self.ctx.buffer(reserve=1024)
             ibo = self.ctx.buffer(reserve=1024)
@@ -317,7 +320,7 @@ class MeshRenderer:
             sl["vbo"].orphan(1024)
             sl["ibo"].orphan(1024)
             sl["vcap"] = sl["icap"] = 1024
-            self._free.append(sid)
+            self._free = [*self._free, sid]
 
     @staticmethod
     def _as_ids(root_id):
