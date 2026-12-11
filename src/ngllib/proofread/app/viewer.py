@@ -107,6 +107,7 @@ AXIS_RGB = ((255, 0, 0), (0, 255, 0), (0, 0, 255))     # x, y, z lines (NG colou
 BOUNDS_RGB = (255, 255, 0)                                  # default annotations (volume bounds)
 IDENTITY = [0.0, 0.0, 0.0, 1.0]
 CLICK_SLOP_PX = 4
+COARSEST_LOD = 2            # the level a mesh is first shown at (0 = full)
 
 
 def default_settings() -> dict[str, Any]:
@@ -443,6 +444,7 @@ class Viewer:
         self._changed_at = 0.0
         self._mesh_futs: dict[str, tuple[int, Any]] = {}
         self._mesh_coarse: set[str] = set()
+        self._mesh_level: dict[str, int] = {}     # level of detail of each mesh on the GPU
         self._mesh_failed: dict[str, float] = {}
         self._tile_roots: dict = {}       # seg tile key -> (edits version, roots)
         self._roots_pending: dict = {}    # seg tile key -> mapping future
@@ -1748,8 +1750,15 @@ class Viewer:
     def _submit_mesh(self, mid: str, force: bool = False) -> None:
         if self.gl is None or mid in self._mesh_futs:
             return
-        coarse_only = self.state["settings"]["segmentation"].get("meshResolution") == "coarse"
-        if self.gl.has_mesh(mid) and not force and (mid not in self._mesh_coarse or coarse_only):
+        # Levels of detail run 0 (full) .. COARSEST_LOD. The settings pick the
+        # level a mesh ends at; it is always FIRST shown at the coarsest one,
+        # which for a large neuron is on screen in a fraction of the time (as
+        # Neuroglancer and the simulator backend show it). Asking for the
+        # final level at once left such a neuron out of the 3D view for many
+        # seconds -- nothing to look at, and nothing for a click to land on.
+        target = 1 if self.state["settings"]["segmentation"].get("meshResolution") == "coarse" else 0
+        have = self._mesh_level.get(mid) if self.gl.has_mesh(mid) else None
+        if have is not None and not force and have <= target:
             return
         if time.monotonic() - self._mesh_failed.get(mid, -1e9) < 30:
             return
@@ -1762,7 +1771,7 @@ class Viewer:
             fut = self._mesh_pool.submit(cache.cached_mesh_parts, self.source, parts["roots"], parts["l2"], 0, bundles)
             self._mesh_futs[mid] = (0, fut)
             return
-        lod = 1 if coarse_only or mid not in self._mesh_coarse else 0
+        lod = COARSEST_LOD if have is None and not force else target
         self._mesh_futs[mid] = (lod, self._mesh_pool.submit(cache.cached_mesh, self.source, mid, lod))
 
     def _refresh_mesh(self, root) -> None:
@@ -1790,8 +1799,9 @@ class Viewer:
                 self._mesh_failed[mid] = time.monotonic()
                 continue
             v, vn, f = out[:3]
-            full = lod == 0 or (len(out) > 3 and bool(out[3]))
+            full = lod == 0 or (len(out) > 3 and bool(out[3]))     # the source may have fewer levels
             self.gl.load_mesh(mid, v, f, normals=vn, replace=True)
+            self._mesh_level[mid] = 0 if full else lod
             if full:
                 self._mesh_coarse.discard(mid)
             else:

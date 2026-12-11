@@ -342,7 +342,7 @@ def test_mesh_resolution_setting_picks_the_level():
     v._mesh_pool = SimpleNamespace(submit=lambda fn, src, mid, lod: calls.append((mid, lod)) or object())
     v.edits = SimpleNamespace(is_local=lambda s: False)
     v.source = None
-    v._mesh_futs, v._mesh_failed, v._mesh_coarse = {}, {}, set()
+    v._mesh_futs, v._mesh_failed, v._mesh_coarse, v._mesh_level = {}, {}, set(), {}
 
     def submit(mid, force=False):
         v._mesh_futs.clear()
@@ -350,16 +350,20 @@ def test_mesh_resolution_setting_picks_the_level():
         v._submit_mesh(mid, force=force)
         return calls[0][1] if calls else None
     seg = v.state["settings"]["segmentation"]
-    assert submit("5") == 1                      # first fetch: coarse level
+    assert submit("5") == 2                      # first shown at the coarsest level
     resident.add("5")
-    v._mesh_coarse.add("5")
-    assert submit("5") == 0                      # then upgraded to full
+    v._mesh_level["5"] = 2
+    assert submit("5") == 0                      # then refined to full
     seg["meshResolution"] = "coarse"
-    assert submit("5") is None                   # coarse-only: the coarse mesh stays
-    v._mesh_coarse.discard("5")
+    assert submit("5") == 1                      # coarse setting: refined to the coarse level only
+    v._mesh_level["5"] = 1
+    assert submit("5") is None                   # ... where it stays
+    v._mesh_level["5"] = 0
     assert submit("5", force=True) == 1          # a resident full mesh is swapped down
     seg["meshResolution"] = "full"
     assert submit("5") is None                   # full and resident: nothing to do
+    resident.discard("5")                        # evicted from the GPU: starts over
+    assert submit("5") == 2
 
 
 def test_slow_panes_are_held_back_only_while_input_drives_another():
