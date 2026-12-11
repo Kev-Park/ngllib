@@ -478,3 +478,48 @@ def test_batched_tiles_equal_single_ones(monkeypatch):
     pal, idx = slices.fetch_tiles("u", "segmentation", 0, "xy", 1, [(0, 0), (1, 0)], (4, 4))[1]
     one = slices.fetch_tile("u", "segmentation", 0, "xy", 1, 1, 0, (4, 4))
     assert np.array_equal(pal[idx], one[0][one[1]])
+
+
+def test_strict_mesh_budget_evicts_and_releases_storage():
+    from collections import OrderedDict
+
+    from ngllib.simulator.render3d import MeshRenderer
+
+    class Buf:
+        def __init__(self):
+            self.size = 1024
+
+        def orphan(self, n):
+            self.size = n
+
+        def write(self, data):
+            assert len(data) <= self.size
+
+    class Ctx:
+        def buffer(self, reserve):
+            return Buf()
+
+        def vertex_array(self, *a, **k):
+            return object()
+
+    r = MeshRenderer.__new__(MeshRenderer)          # the slot pool alone: no GL
+    r.ctx, r.prog = Ctx(), None
+    r._budget, r._n_slots, r._strict = 3000 * 40, 8, True
+    r._free, r._slots, r._vaos = [], [], OrderedDict()
+    tri = np.asarray([[0, 1, 2]], dtype="i4")
+
+    def mesh(n):                                    # n vertices -> 24 n bytes of vertex storage
+        return np.zeros((n, 3), "f4"), tri
+
+    for k in range(4):
+        r.load_mesh(str(k), *mesh(1000), normals=np.zeros((1000, 3), "f4"))
+    assert list(r._vaos) == ["0", "1", "2", "3"] and r._vao_bytes <= r._budget      # 4 x ~24 KB fit in 120 KB
+    r.load_mesh("big", *mesh(3000), normals=np.zeros((3000, 3), "f4"))              # 72 KB: the oldest give way
+    assert "big" in r._vaos and r._vao_bytes <= r._budget and "0" not in r._vaos
+    freed = [sl for sl in r._slots if sl["vcap"] == 1024]
+    assert freed and all(sl["vbo"].size == 1024 for sl in freed)                    # storage given back
+    n_slots = len(r._slots)
+    r.load_mesh("next", *mesh(500), normals=np.zeros((500, 3), "f4"))
+    assert len(r._slots) == n_slots                                                 # an emptied slot is reused
+    r.load_mesh("huge", *mesh(9000), normals=np.zeros((9000, 3), "f4"))             # alone over the budget: kept
+    assert list(r._vaos) == ["huge"]

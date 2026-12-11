@@ -122,7 +122,8 @@ class MeshRenderer:
             color_attachments=[self._color], depth_attachment=self._depth)
 
     def __init__(self, width: int, height: int,
-                 mesh_budget_bytes: int | None = None):
+                 mesh_budget_bytes: int | None = None, mesh_slots: int | None = None,
+                 strict_budget: bool = False):
         import moderngl
 
         self._moderngl = moderngl
@@ -217,7 +218,19 @@ class MeshRenderer:
         # random neurons, 2026-09-12), so the count is what bounds VRAM:
         # a trained policy shows one neuron at a time and needs 2-3 slots;
         # evicting a still-selected mesh only costs an async refetch.
-        self._n_slots = max(2, min(64, self._budget // self.SLOT_NOMINAL_BYTES))
+        self._n_slots = (int(mesh_slots) if mesh_slots
+                         else max(2, min(64, self._budget // self.SLOT_NOMINAL_BYTES)))
+        # strict_budget (the interactive viewer and its Environment backend):
+        # there the slot count must cover every segment on screen at once --
+        # a proofreader, or an exploring agent, keeps dozens selected -- so it
+        # cannot also be what bounds memory: 32 slots each ratcheted up to the
+        # largest mesh they ever held is gigabytes per process, on the card
+        # AND in host memory (the driver mirrors buffer storage; 32 envs grew
+        # 98 -> 264 GB in an hour, 2026-12-11). With strict_budget the byte
+        # budget is enforced: over it, the least recently drawn meshes are
+        # evicted and their slots' storage given back (see _enforce_budget).
+        self._strict = bool(strict_budget)
+        self._free: list[int] = []            # emptied slots (strict_budget only)
         self._slots: list[dict] = []          # created lazily, index = slot id
         # root_id -> (slot id, index count); insertion order is LRU order.
         self._vaos: OrderedDict[str, tuple[int, int]] = OrderedDict()
@@ -233,6 +246,8 @@ class MeshRenderer:
         return root_id in self._vaos
 
     def _acquire_slot(self) -> int:
+        if self._free:
+            return self._free.pop()
         if len(self._slots) < self._n_slots:
             vbo = self.ctx.buffer(reserve=1024)
             ibo = self.ctx.buffer(reserve=1024)
@@ -286,6 +301,23 @@ class MeshRenderer:
         self._fill_slot(sid, np.hstack([v, vn.astype("f4")]).tobytes(),
                         f.tobytes())
         self._vaos[root_id] = (sid, int(f.size))
+        if self._strict:
+            self._enforce_budget()
+
+    def _enforce_budget(self) -> None:
+        """Hold the slots' total storage under the byte budget: evict the
+        least recently drawn meshes and shrink their slots back to nothing.
+        The mesh just loaded stays even if it alone is over the budget (the
+        caller is about to draw it). A shrink is a GL reallocation, the event
+        the slot pool exists to avoid, but only this many happen: one per
+        mesh that did not fit."""
+        while self._vao_bytes > self._budget and len(self._vaos) > 1:
+            _, (sid, _) = self._vaos.popitem(last=False)
+            sl = self._slots[sid]
+            sl["vbo"].orphan(1024)
+            sl["ibo"].orphan(1024)
+            sl["vcap"] = sl["icap"] = 1024
+            self._free.append(sid)
 
     @staticmethod
     def _as_ids(root_id):

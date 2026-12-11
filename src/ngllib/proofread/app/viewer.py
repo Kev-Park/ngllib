@@ -309,7 +309,8 @@ class Viewer:
                  state: dict[str, Any] | None = None, record: str | None = None,
                  record_frames: str | None = None, fetch_workers: int | None = None,
                  jpeg_quality: int = 90, edits_backend=None, tile_budget_mb: int = 1024,
-                 static_roots: bool = False, prefetch_edits: bool = True):
+                 static_roots: bool = False, prefetch_edits: bool = True,
+                 mesh_budget_mb: int = 1024, mesh_slots: int = 64):
         if dataset not in DATASETS:
             raise ValueError(f"dataset must be one of {sorted(DATASETS)}")
         self.dataset_key = dataset
@@ -325,6 +326,11 @@ class Viewer:
         # static_roots: tint the cross-sections from the dataset's static
         # root-id volume while nothing needs supervoxels (see _seg_layer).
         # prefetch_edits: warm every selected segment's graph for a later cut.
+        # Meshes on the GPU: up to `mesh_slots` at once within `mesh_budget_mb`
+        # (enforced: the least recently drawn give way). The driver mirrors
+        # this storage in host memory, so it bounds both.
+        self._mesh_budget = int(mesh_budget_mb) << 20
+        self._mesh_slots = int(mesh_slots)
         self._want_static_roots = bool(static_roots)
         self._prefetch_edits = bool(prefetch_edits)
         self.sink: Callable[[str, Any], None] | None = None
@@ -395,7 +401,8 @@ class Viewer:
             self._mesh_pool.submit(worker_mesh_warm, self.source)
         self.gl_error = None
         try:
-            self.gl = MeshRenderer(64, 64)
+            self.gl = MeshRenderer(64, 64, mesh_budget_bytes=self._mesh_budget,
+                                   mesh_slots=self._mesh_slots, strict_budget=True)
             logger.info("viewer GL: %s", self.gl.ctx.info.get("GL_RENDERER"))
         except Exception as e:  # noqa: BLE001 - the 2D panes and edits work without GL
             # No OpenGL 3.3 (a VM, Remote Desktop, or a missing driver):

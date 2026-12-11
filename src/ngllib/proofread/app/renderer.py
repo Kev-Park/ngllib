@@ -61,7 +61,7 @@ class ViewerRenderer:
                  step_timeout: float = 15.0, reset_timeout: float = 60.0,
                  coarse_meshes: bool = True, fetch_workers: int = 2, tile_budget_mb: int = 128,
                  static_roots: bool = True, prefetch_edits: bool = True, start_timeout: float = 300.0,
-                 settings: dict[str, Any] | None = None):
+                 settings: dict[str, Any] | None = None, mesh_budget_mb: int = 384, mesh_slots: int = 32):
         self.layout = PaneLayout(window_size=window_size, capture_scale=capture_scale,
                                  image_size=image_size, left_pane=left_pane, right_pane=right_pane)
         if dataset not in DATASETS:
@@ -79,6 +79,8 @@ class ViewerRenderer:
         self._static_roots = bool(static_roots)
         self._prefetch_edits = bool(prefetch_edits)
         self.start_timeout = float(start_timeout)
+        # Per environment, and a node runs dozens: 32 (coarse) meshes at once, 384 MB of them.
+        self._mesh_budget_mb, self._mesh_slots = int(mesh_budget_mb), int(mesh_slots)
         # The viewer's own settings (the Rendering tab and the menu toggles),
         # e.g. {"showSlices": False, "segmentation": {"meshes": False}}.
         self._settings = copy.deepcopy(settings or {})
@@ -144,7 +146,8 @@ class ViewerRenderer:
                                          scale=self.layout.capture_scale, layout="xy-3d",
                                          state={"settings": settings}, fetch_workers=self._fetch_workers,
                                          tile_budget_mb=self._tile_budget_mb, static_roots=self._static_roots,
-                                         prefetch_edits=self._prefetch_edits)
+                                         prefetch_edits=self._prefetch_edits,
+                                         mesh_budget_mb=self._mesh_budget_mb, mesh_slots=self._mesh_slots)
                 break
             except Exception as e:  # noqa: BLE001 - one error type for the environment
                 if time.monotonic() + delay > deadline:
