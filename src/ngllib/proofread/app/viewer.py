@@ -420,6 +420,7 @@ class Viewer:
         self._io_pool = ThreadPoolExecutor(2, thread_name_prefix="viewer-io")
         self._pick_em = None
         self._sv_volume = None           # supervoxel volume handle for point picks (static_roots)
+        self._root_volumes: dict = {}    # level -> static root volume handle, for point picks
 
         st = {"position": [0.0, 0.0, 0.0], "crossSectionScale": 1.0, "projectionScale": 20000.0,
               "projectionOrientation": list(IDENTITY), "crossSectionOrientation": list(IDENTITY),
@@ -926,6 +927,22 @@ class Viewer:
             return int(self.edits.map_roots([root])[0]) or None
         return None
 
+    def _root_point(self, pane: Pane, world_nm) -> int | None:
+        """Segment at a point, read from the static root volume itself (one
+        voxel, at the level the pane draws so the pick agrees with the tint)."""
+        level = self._level("roots", pane)
+        vol = self._root_volumes.get(level)
+        if vol is None:
+            from cloudvolume import CloudVolume
+
+            vol = self._root_volumes[level] = CloudVolume(
+                self.spec["static_seg"], mip=level, use_https=True, progress=False,
+                fill_missing=True, bounded=False, cache=False)
+        res = self.scales["roots"][level].resolution
+        i = [int(math.floor(world_nm[a] / res[a])) for a in range(3)]
+        root = int(np.asarray(vol[i[0]:i[0] + 1, i[1]:i[1] + 1, i[2]:i[2] + 1]).reshape(-1)[0])
+        return int(self.edits.map_roots([root])[0]) or None
+
     def _sv_point(self, world_nm) -> int | None:
         """Supervoxel at a point, read from the supervoxel volume itself (one
         voxel): a pick made while the static root tiles are what is loaded."""
@@ -1123,6 +1140,11 @@ class Viewer:
             return
         if pane.axis is not None and self._seg_layer() == "roots":
             root = self._root_at(pane, x, y)
+            if root is None:
+                # Its tile has not landed (a view just jumped to): read the
+                # one voxel, as the simulator backend selects -- there a click
+                # is a point query, not a lookup in what happens to be drawn.
+                root = self._root_point(pane, self.slice_world_nm(pane, x, y))
         elif pane.axis is not None:
             sv = self._sv_at(pane, x, y)
             if not sv:
