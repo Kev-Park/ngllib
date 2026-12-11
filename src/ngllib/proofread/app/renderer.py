@@ -60,7 +60,8 @@ class ViewerRenderer:
                  right_pane: bool = True, dataset: str = "public", wait: bool = True,
                  step_timeout: float = 15.0, reset_timeout: float = 60.0,
                  coarse_meshes: bool = True, fetch_workers: int = 2, tile_budget_mb: int = 128,
-                 static_roots: bool = True, prefetch_edits: bool = True, start_timeout: float = 300.0):
+                 static_roots: bool = True, prefetch_edits: bool = True, start_timeout: float = 300.0,
+                 settings: dict[str, Any] | None = None):
         self.layout = PaneLayout(window_size=window_size, capture_scale=capture_scale,
                                  image_size=image_size, left_pane=left_pane, right_pane=right_pane)
         if dataset not in DATASETS:
@@ -78,6 +79,9 @@ class ViewerRenderer:
         self._static_roots = bool(static_roots)
         self._prefetch_edits = bool(prefetch_edits)
         self.start_timeout = float(start_timeout)
+        # The viewer's own settings (the Rendering tab and the menu toggles),
+        # e.g. {"showSlices": False, "segmentation": {"meshes": False}}.
+        self._settings = copy.deepcopy(settings or {})
         self.events = EventLog(path_template="")     # replaced by the environment
         self.hv: HeadlessViewer | None = None
         self._after_reset = False
@@ -120,7 +124,9 @@ class ViewerRenderer:
     def open(self) -> None:
         if self.hv is not None:
             return
-        settings = {"segmentation": {"meshResolution": "coarse"}} if self._coarse else {}
+        settings = copy.deepcopy(self._settings)
+        if self._coarse:
+            settings.setdefault("segmentation", {}).setdefault("meshResolution", "coarse")
         # Memory is per ENVIRONMENT here, and a node runs dozens: a person's
         # viewer keeps 1 GB of tiles and, in each fetch worker, 256 MB of
         # chunks per resolution level per layer -- 32 environments of that
