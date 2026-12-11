@@ -233,6 +233,18 @@ class ViewerRenderer:
         state = S.coerce({k: copy.deepcopy(hv.viewer.state[k]) for k in VIEW_KEYS if k in hv.viewer.state})
         return state, self._frame(panes)
 
+    def mesh_zmax(self, rid) -> float | None:
+        """Intrinsic z-max (voxel units) of a segment whose mesh has loaded,
+        else None -- the optional backend method the simulator also provides,
+        which climbing tasks read as metadata (never an observation). Without
+        it such a task's reward silently loses the terms built on it."""
+        if self.hv is None:
+            return None
+        try:
+            return self.hv.viewer.mesh_zmax(int(str(rid).lstrip("!")))
+        except ValueError:
+            return None
+
     def _settle(self, timeout: float) -> bool:
         """`HeadlessViewer.settle`, also adding to `wait_by_kind` how long the
         view waited for each kind of data (they overlap: tiles and meshes

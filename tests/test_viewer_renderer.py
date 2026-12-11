@@ -46,6 +46,11 @@ def test_observation_has_the_shared_geometry_and_both_panes(env):
     assert img[band:, :450].std() > 10                            # the cross-section
     assert img[band:, 450:].any()                                 # the selected segment in 3D
     assert env.unwrapped._renderer.timeouts == 0
+    backend = env.unwrapped._renderer
+    seg = backend.hv.viewer.state["segments"][0]
+    zmax = backend.mesh_zmax(seg)                                 # the loaded mesh's top, in voxels
+    assert zmax is not None and 0 < zmax <= demo.SHAPE[2] + 1
+    assert backend.mesh_zmax("123456789") is None                 # nothing loaded for it
 
 
 def test_edit_state_and_clicks_go_through_the_viewer(env):

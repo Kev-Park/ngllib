@@ -446,6 +446,7 @@ class Viewer:
         self._mesh_futs: dict[str, tuple[int, Any]] = {}
         self._mesh_coarse: set[str] = set()
         self._mesh_level: dict[str, int] = {}     # level of detail of each mesh on the GPU
+        self._mesh_zmax: dict[str, float] = {}    # highest z (voxels) of each mesh that has loaded
         self._mesh_failed: dict[str, float] = {}
         self._tile_roots: dict = {}       # seg tile key -> (edits version, roots)
         self._roots_pending: dict = {}    # seg tile key -> mapping future
@@ -1641,6 +1642,12 @@ class Viewer:
                 return [str(r) for r in parts["roots"]]
         return [str(sid)]
 
+    def mesh_zmax(self, segment) -> float | None:
+        """Highest z (voxel units, as `position`) of a segment whose mesh has
+        loaded, else None; a finer level overwrites the coarse estimate."""
+        zs = [self._mesh_zmax[m] for m in self._mesh_ids(segment) if m in self._mesh_zmax]
+        return max(zs) if zs else None
+
     def _draw_ids(self):
         ids, colors = [], []
         if not (self.state["settings"]["segmentation"]["visible"]
@@ -1824,6 +1831,10 @@ class Viewer:
             full = lod == 0 or (len(out) > 3 and bool(out[3]))     # the source may have fewer levels
             self.gl.load_mesh(mid, v, f, normals=vn, replace=True)
             self._mesh_level[mid] = 0 if full else lod
+            if len(v):
+                if len(self._mesh_zmax) > 50000:
+                    self._mesh_zmax.clear()
+                self._mesh_zmax[mid] = float(np.asarray(v)[:, 2].max()) / float(self.voxel_nm[2])
             if full:
                 self._mesh_coarse.discard(mid)
             else:
