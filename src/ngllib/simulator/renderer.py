@@ -350,6 +350,17 @@ class SimulatorRenderer:
         if self._meshes is None:
             self._meshes = MeshStore(self.source)
 
+    def memory_stats(self) -> dict[str, Any]:
+        """Sizes of this renderer's own caches (diagnostics for memory soaks):
+        GL mesh slots (capacity floats with the largest mesh each has held),
+        plane textures, the decoded-mesh store and in-flight mesh fetches."""
+        r, m = self._renderer, self._meshes
+        caps = sorted(((sl["vcap"] + sl["icap"]) >> 20 for sl in r._slots), reverse=True) if r else []
+        return {"gl_slot_mb": caps, "gl_slot_limit": r._n_slots if r else 0,
+                "gl_plane_tex": len(r._plane_tex) if r else 0,
+                "mesh_store_mb": (m._bytes >> 20) if m else 0, "mesh_store_n": len(m._meshes) if m else 0,
+                "mesh_futs": len(self._mesh_futs), "spec_futs": len(self._spec_futs)}
+
     def _ensure_credentials(self) -> None:
         """Make a CAVE token reachable by CloudVolume and its fetch workers.
 
