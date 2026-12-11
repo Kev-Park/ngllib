@@ -62,6 +62,8 @@ DATASETS: dict[str, dict[str, Any]] = {
         "frozen": True,
         # Static export of the same roots: much faster meshes than graphene's.
         "mesh": "precomputed://gs://flywire_v141_m783",
+        # ... and its segmentation volume, root ids per voxel (see Viewer(static_roots=)).
+        "static_seg": "precomputed://gs://flywire_v141_m783",
         "voxel_nm": (4.0, 4.0, 40.0),
         # The bossdb EM's mip 0 (4 nm) is an empty placeholder; data starts at 8 nm.
         "em_min_mip": 1,
@@ -306,7 +308,8 @@ class Viewer:
     def __init__(self, dataset: str = "public", edits: str = "local", *,
                  state: dict[str, Any] | None = None, record: str | None = None,
                  record_frames: str | None = None, fetch_workers: int | None = None,
-                 jpeg_quality: int = 90, edits_backend=None, tile_budget_mb: int = 1024):
+                 jpeg_quality: int = 90, edits_backend=None, tile_budget_mb: int = 1024,
+                 static_roots: bool = False, prefetch_edits: bool = True):
         if dataset not in DATASETS:
             raise ValueError(f"dataset must be one of {sorted(DATASETS)}")
         self.dataset_key = dataset
@@ -319,6 +322,11 @@ class Viewer:
         self._fetch_workers = fetch_workers or max(2, min(6, cpus // 2))
         self.jpeg_quality = int(jpeg_quality)
         self._tile_budget = int(tile_budget_mb) << 20
+        # static_roots: tint the cross-sections from the dataset's static
+        # root-id volume while nothing needs supervoxels (see _seg_layer).
+        # prefetch_edits: warm every selected segment's graph for a later cut.
+        self._want_static_roots = bool(static_roots)
+        self._prefetch_edits = bool(prefetch_edits)
         self.sink: Callable[[str, Any], None] | None = None
         self._inbox: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
@@ -372,10 +380,15 @@ class Viewer:
         self.scales = {"image": read_scales(spec["em"], "image")[spec.get("em_min_mip", 0):],
                        "segmentation": read_scales(spec["seg"], "segmentation")}
         self._mip_offset = {"image": spec.get("em_min_mip", 0), "segmentation": 0}
+        layers = {"image": (spec["em"], "image"), "segmentation": (spec["seg"], "segmentation")}
+        self._static_roots = bool(self._want_static_roots and spec.get("static_seg"))
+        if self._static_roots:
+            self.scales["roots"] = read_scales(spec["static_seg"], "segmentation")
+            self._mip_offset["roots"] = 0
+            layers["roots"] = (spec["static_seg"], "segmentation")
         ctx = multiprocessing.get_context("spawn")
         self._tile_pool = ProcessPoolExecutor(self._fetch_workers, mp_context=ctx)
-        self.tiles = TileCache(self._tile_pool, {"image": (spec["em"], "image"),
-                                                 "segmentation": (spec["seg"], "segmentation")},
+        self.tiles = TileCache(self._tile_pool, layers,
                                max_inflight=3 * self._fetch_workers, budget_bytes=self._tile_budget)
         self._mesh_pool = ProcessPoolExecutor(2, mp_context=ctx)
         for _ in range(2):
@@ -398,6 +411,7 @@ class Viewer:
         self._edit_fut = None
         self._io_pool = ThreadPoolExecutor(2, thread_name_prefix="viewer-io")
         self._pick_em = None
+        self._sv_volume = None           # supervoxel volume handle for point picks (static_roots)
 
         st = {"position": [0.0, 0.0, 0.0], "crossSectionScale": 1.0, "projectionScale": 20000.0,
               "projectionOrientation": list(IDENTITY), "crossSectionOrientation": list(IDENTITY),
@@ -718,7 +732,10 @@ class Viewer:
             self._drag = None
         if pane.axis is not None:
             self.cursor_nm = self.slice_world_nm(pane, x, y)
-            self._set_hover(self._sv_at(pane, x, y))
+            if self._seg_layer() == "roots":
+                self._set_hover_root(self._root_at(pane, x, y))
+            else:
+                self._set_hover(self._sv_at(pane, x, y))
         else:
             self.cursor_nm = None
             self._set_hover(None)
@@ -741,6 +758,18 @@ class Viewer:
                 pick = Pick(new[0], new[1] or 0, tuple(self.cursor_nm)) if self.cursor_nm is not None else None
                 if pick is not None:
                     self.session.hover(pick)
+
+    def _set_hover_root(self, root) -> None:
+        """`_set_hover` when the segment is known but its supervoxel is not
+        (static root tiles): the highlight follows; the edit hint has no
+        supervoxel to warm."""
+        new = (0, int(root)) if root else None
+        if new != self.hover:
+            old_root = self.hover[1] if self.hover else None
+            self.hover = new
+            self._ui_dirty = True
+            if (new[1] if new else None) != old_root and self.state["settings"]["segmentation"]["hoverHighlight"]:
+                self._touch([p for p in self.layout_panes if p != "3d"])
 
     def _root_cached(self, sv) -> int | None:
         if self.edits.resolvable([sv]):
@@ -848,6 +877,60 @@ class Viewer:
     def _seg_level(self, pane: Pane) -> int:
         return self._level("segmentation", pane)
 
+    def _seg_layer(self) -> str:
+        """The tiles the cross-sections' segmentation is drawn from.
+
+        "segmentation" is the supervoxel volume, mapped to segments through
+        the graph: exact under any edit, but a zoomed-out view holds hundreds
+        of thousands of supervoxels and the graph server takes 10-40 s to map
+        them (0.7 s at full resolution). With `static_roots` on a dataset
+        that has a static export, "roots" is that export -- root ids per
+        voxel, nothing to map, no graph server -- used whenever the picture
+        does not depend on supervoxels: no split in the sandbox, no edit tool
+        or multicut engaged, no shatter, sections not rotated. Whole-root
+        merges are applied to it (`map_roots`). Coarse levels of the two
+        volumes were downsampled separately, so they differ by a pixel at
+        segment borders there."""
+        if not self._static_roots or self.oblique():
+            return "segmentation"
+        s = self.session
+        if (s.mode is not None or s.multicut.root is not None or s.path_points or self._tool
+                or self.state["settings"]["segmentation"].get("shatter")
+                or not hasattr(self.edits, "map_roots") or self.edits.has_splits()):
+            return "segmentation"
+        return "roots"
+
+    def _root_at(self, pane: Pane, x: float, y: float) -> int | None:
+        """Segment under a slice-pane point, from the static root tiles."""
+        world = self.slice_world_nm(pane, x, y)
+        u, v, w = AXES[pane.axis]
+        scales = self.scales["roots"]
+        for level in range(self._level("roots", pane), len(scales)):
+            res = scales[level].resolution
+            shp = tile_shape(res, u, v)
+            iu, iv, iw = (int(math.floor(world[a] / res[a])) for a in (u, v, w))
+            data = self.tiles.get(("roots", level, pane.axis, iw, iu // shp[0], iv // shp[1], shp))
+            if data is None:
+                continue
+            pal, idx = data
+            root = int(pal[idx[iv % shp[1], iu % shp[0]]])
+            return int(self.edits.map_roots([root])[0]) or None
+        return None
+
+    def _sv_point(self, world_nm) -> int | None:
+        """Supervoxel at a point, read from the supervoxel volume itself (one
+        voxel): a pick made while the static root tiles are what is loaded."""
+        if self._sv_volume is None:
+            from cloudvolume import CloudVolume
+
+            kw = dict(mip=0, use_https=True, progress=False, fill_missing=True, bounded=False, cache=False)
+            if self.spec["seg"].startswith("graphene://"):
+                kw["agglomerate"] = False
+            self._sv_volume = CloudVolume(self.spec["seg"], **kw)
+        res = self.scales["segmentation"][0].resolution
+        i = [int(math.floor(world_nm[a] / res[a])) for a in range(3)]
+        return int(np.asarray(self._sv_volume[i[0]:i[0] + 1, i[1]:i[1] + 1, i[2]:i[2] + 1]).reshape(-1)[0]) or None
+
     def _sv_at(self, pane: Pane, x: float, y: float) -> int | None:
         """Supervoxel under a slice-pane point, read from the loaded tiles (the
         one drawn there; Neuroglancer picks from what it rendered)."""
@@ -878,6 +961,10 @@ class Viewer:
 
     def _pick_slice(self, pane: Pane, x: float, y: float) -> Pick | None:
         sv = self._sv_at(pane, x, y)
+        if not sv and self._static_roots:
+            # The supervoxel tiles may not be loaded: the view was drawn from
+            # the static roots until this tool was turned on.
+            sv = self._sv_point(self.slice_world_nm(pane, x, y))
         if not sv:
             return None
         root = int(self.edits.resolve([sv])[0])
@@ -1025,7 +1112,9 @@ class Viewer:
     def _select_at(self, pane: Pane, x: float, y: float) -> None:
         if self.state["settings"]["segmentation"].get("ignoreSegmentInteractions"):
             return
-        if pane.axis is not None:
+        if pane.axis is not None and self._seg_layer() == "roots":
+            root = self._root_at(pane, x, y)
+        elif pane.axis is not None:
             sv = self._sv_at(pane, x, y)
             if not sv:
                 return
@@ -1557,7 +1646,7 @@ class Viewer:
             return
         self._prefetch_key = key
         try:
-            if hasattr(edits, "prefetch_segment"):
+            if hasattr(edits, "prefetch_segment") and (self._prefetch_edits or tool_on):
                 for sid in vis:
                     edits.prefetch_segment(sid)
             if box is not None and hasattr(edits, "prefetch_view"):
@@ -1605,6 +1694,8 @@ class Viewer:
                     W, H = pane.px
                     for layer in ("image", "segmentation"):
                         if st["settings"][layer]["visible"]:
+                            if layer == "segmentation":
+                                layer = self._seg_layer()
                             plan, _ = self._plan(layer, self._level(layer, pane), pane, self.pos_nm(), W, H)
                             keys.extend(p[0] for p in plan)
         finally:
@@ -1773,6 +1864,10 @@ class Viewer:
         supervoxels are still being mapped."""
         version = getattr(self.edits, "version", 0)
         entry = self._tile_roots.get(key)
+        if key[0] == "roots" and (entry is None or entry[0] != version):
+            if len(self._tile_roots) > 20000:
+                self._tile_roots.clear()
+            entry = self._tile_roots[key] = (version, self.edits.map_roots(pal))    # root ids: nothing to ask
         if entry is None or entry[0] != version:
             if key in self._roots_pending or key in self._map_wanted:
                 return None
@@ -1956,12 +2051,15 @@ class Viewer:
         # (coarse tiles go first); one blend at the end, so a coarse tile
         # under a fine one never tints twice. Entry 0 is transparent.
         pals = self._view_pals[pane.name] = {}
+        seg = self._seg_layer()
+        self._missing[(pane.name, "roots" if seg == "segmentation" else "segmentation")] = 0
         gidx = np.zeros((H, W), dtype=np.int32)
         premul, alphas, count = [np.zeros((1, 3), np.float32)], [np.zeros(1, np.float32)], [1]
 
         def put(rr, cc, data, lv, lu, key=None):
             pal, idx = data
-            pals[key] = pal
+            if seg == "segmentation":
+                pals[key] = pal          # supervoxels of the view, for the edit prefetches
             lut = self._tile_lut(key, pal)
             if lut is None:
                 return                  # untinted until its mapping lands
@@ -1973,7 +2071,7 @@ class Viewer:
             premul.append(rgb * (255.0 * alpha)[:, None])
             alphas.append(alpha)
             count[0] += len(alpha)
-        self._draw_layer("segmentation", pane, pos, W, H, wants, prefetch, put, pass_key=True)
+        self._draw_layer(seg, pane, pos, W, H, wants, prefetch, put, pass_key=True)
         self.tiles.want(wants + prefetch, pane.name)
         self._flush_mapping()
         return _blend(base, gidx, premul, alphas)

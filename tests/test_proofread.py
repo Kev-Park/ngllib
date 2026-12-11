@@ -692,3 +692,17 @@ def test_unknown_synthetic_id_has_no_mesh_parts():
     e = edits()
     assert e.mesh_parts(SYNTHETIC_BASE + 12345) == {"roots": [], "l2": []}
     assert e.mesh_parts(R1) == {"roots": [R1], "l2": []}
+
+
+def test_roots_map_without_supervoxels_until_a_split():
+    e = edits()
+    assert not e.has_splits() and e.map_roots([R1, R2, 5]).tolist() == [R1, R2, 5]
+    new = e.merge(P(2), P(7)).added[0]
+    assert not e.has_splits()                               # whole roots: still a root-level map
+    assert e.map_roots([R1, R2, 5, 0]).tolist() == [new, new, 5, 0]
+    e.undo()
+    assert e.map_roots([R1, R2]).tolist() == [R1, R2]
+    e.split([P(1)], [P(6)])
+    assert e.has_splits()                                   # pieces of one root: supervoxels decide now
+    e.undo()
+    assert not e.has_splits()

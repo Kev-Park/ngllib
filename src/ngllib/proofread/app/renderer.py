@@ -21,6 +21,12 @@ view fill in and as the simulator backend's 2D pane does; `step_timeout`
 bounds the wait instead (0.1 = at most 100 ms per step). The first
 observation of an episode always waits. `incomplete / observations` says how
 often a frame was drawn with something still loading.
+
+`static_roots` (on by default here, off in the interactive viewer) tints the
+sections from the dataset's static root-id volume while no edit needs
+supervoxels -- what the simulator backend shows, with no graph-server lookup
+(`Viewer._seg_layer`). `prefetch_edits=False` stops warming every selected
+segment's graph, for tasks that never cut.
 """
 
 from __future__ import annotations
@@ -53,7 +59,8 @@ class ViewerRenderer:
                  image_size: tuple[int, int] | None = None, left_pane: bool = False,
                  right_pane: bool = True, dataset: str = "public", wait: bool = True,
                  step_timeout: float = 15.0, reset_timeout: float = 60.0,
-                 coarse_meshes: bool = True, fetch_workers: int = 2, tile_budget_mb: int = 128):
+                 coarse_meshes: bool = True, fetch_workers: int = 2, tile_budget_mb: int = 128,
+                 static_roots: bool = True, prefetch_edits: bool = True):
         self.layout = PaneLayout(window_size=window_size, capture_scale=capture_scale,
                                  image_size=image_size, left_pane=left_pane, right_pane=right_pane)
         if dataset not in DATASETS:
@@ -68,6 +75,8 @@ class ViewerRenderer:
         self._coarse = coarse_meshes
         self._fetch_workers = int(fetch_workers)
         self._tile_budget_mb = int(tile_budget_mb)
+        self._static_roots = bool(static_roots)
+        self._prefetch_edits = bool(prefetch_edits)
         self.events = EventLog(path_template="")     # replaced by the environment
         self.hv: HeadlessViewer | None = None
         self._after_reset = False
@@ -121,7 +130,8 @@ class ViewerRenderer:
             self.hv = HeadlessViewer(self.dataset_key, panes={"xy": self._pane_css, "3d": self._pane_css},
                                      scale=self.layout.capture_scale, layout="xy-3d",
                                      state={"settings": settings}, fetch_workers=self._fetch_workers,
-                                     tile_budget_mb=self._tile_budget_mb)
+                                     tile_budget_mb=self._tile_budget_mb, static_roots=self._static_roots,
+                                     prefetch_edits=self._prefetch_edits)
         except Exception as e:  # noqa: BLE001 - one error type for the environment
             raise RendererError(f"viewer engine failed to start: {type(e).__name__}: {e}") from e
         v = self.hv.viewer

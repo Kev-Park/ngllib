@@ -250,6 +250,27 @@ class LocalEdits:
                     l2.add(p)
         return {"roots": roots, "l2": sorted(l2)}
 
+    def has_splits(self) -> bool:
+        """Whether any segment is held at a finer grain than whole base roots
+        (a split, or a merge after one): only then does the segment of a
+        voxel depend on its supervoxel and not just on its base root."""
+        with self._lock:
+            return any(k != "root" for seg in self._segments.values() for k, _ in seg.nodes)
+
+    def map_roots(self, roots) -> np.ndarray:
+        """Current segment of each BASE ROOT -- for callers that already know
+        the base root of what they draw (a static export of a frozen graph).
+        Exact while `has_splits()` is False; needs no request."""
+        out = np.asarray(roots, dtype=np.uint64).reshape(-1).copy()
+        with self._lock:
+            if self._touched:
+                hit = np.isin(out, np.fromiter(self._touched, dtype=np.uint64))
+                for i in np.nonzero(hit)[0]:
+                    seg = self._owner.get(("root", int(out[i])))
+                    if seg is not None:
+                        out[i] = seg
+        return out
+
     def fragment_bundles(self, segment_id: int) -> list[tuple[int, list[int]]]:
         """(base root, every level-2 node of it) for the roots this segment
         holds level-2 nodes of -- how a mesh cache groups their fragments.

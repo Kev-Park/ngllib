@@ -89,7 +89,7 @@ class HeadlessViewer:
         v = self.viewer
         slices = [n for n in v.layout_panes if n != "3d"]
         return {"image": any(v._missing.get((n, "image")) for n in slices),
-                "segmentation": any(v._missing.get((n, "segmentation")) for n in slices),
+                "segmentation": any(v._missing.get((n, layer)) for n in slices for layer in ("segmentation", "roots")),
                 "mapping": bool(v._roots_pending or v._map_wanted),
                 "mesh": any(mid in v._mesh_futs for mid in v._draw_ids()[0]),
                 "edit": v._edit_fut is not None}
