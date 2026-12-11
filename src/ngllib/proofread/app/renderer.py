@@ -203,7 +203,7 @@ class ViewerRenderer:
         self.incomplete += bool(pend)
         for k in pend:
             self.incomplete_kinds[k] = self.incomplete_kinds.get(k, 0) + 1
-        if self.observations % 2000 == 0:
+        if self.observations % 500 == 0:
             n = self.observations
             logger.info("viewer backend: %d observations, %.1f%% drawn while still loading (%s), %.0f ms mean wait, %d timeouts",
                         n, 100 * self.incomplete / n,
