@@ -131,8 +131,11 @@ def semantics(args):
         if top is not None:
             cases.append(("2d_shift_up_at_upper_bound", 450, 450, -100, True, 1, "2d",
                           {"position": top}))
+        if math.isfinite(lower[2]):
+            cases.append(("2d_shift_down_at_lower_bound", 450, 450, 100, True, 1, "2d",
+                          {"position": [frac[0], frac[1], lower[2] + 2.2]}))
         for name, x, y, dy, shift, notches, pane, over in cases:
-            start = dict(base, position=frac, **over)
+            start = {**base, "position": frac, **over}
             r.reset_to(start)
             r.page.wait_for_timeout(500)
             before, _ = r.observe()
@@ -178,12 +181,17 @@ def parity(args):
              ("2d_up", act(300, 600, True)), ("2d_shift_down", act(450, 450, False, True)),
              ("3d_up", act(1350, 450, True)), ("2d_down", act(450, 450, False)),
              ("2d_shift_up", act(450, 450, True, True))]
-    rows = []
+    rows, edge_rows = [], []
     try:
         chrome.reset()
         start = chrome.renderer.default_state()
         assert_hardware(chrome.renderer.page)
         chrome.renderer.page.evaluate("viewer.showAxisLines.value = false")
+        from ngllib.simulator.em import coordinate_bounds
+        ng = chrome.renderer.page.evaluate(COORDS_JS)
+        ours = coordinate_bounds(sim.renderer.source)
+        print("BOUNDS chrome", ng["lower"], ng["upper"], "simulator", ours, flush=True)
+        assert [list(ours[0]), list(ours[1])] == [ng["lower"], ng["upper"]], "bounds differ"
         sim.reset(options={"state": start})
         prev = None
         for i, (name, action) in enumerate(steps):
@@ -214,6 +222,20 @@ def parity(args):
         Image.fromarray(np.concatenate([prev[0][:, :450], hover_frame[:, :450]], axis=1)).save(
             args.out/"hover_parked_vs_hovering.png")
         print("HOVER", json.dumps(hover), flush=True)
+        # Both backends clamp at the volume's top: two shift notches from 3.3
+        # slices below the upper bound must land on the same last slice.
+        p0 = start["position"]
+        edge = {**start, "position": [p0[0], p0[1], ng["upper"][2] - 3.3]}
+        chrome.reset(options={"state": edge})
+        sim.reset(options={"state": edge})
+        for k in range(2):
+            c_state = chrome.step(act(450, 450, True, True))[4]["json_state"]
+            s_state = sim.step(act(450, 450, True, True))[4]["json_state"]
+            ok, err = same_state(c_state, s_state)
+            row = dict(step=f"edge{k}", name="2d_shift_up_at_upper_bound", state_ok=ok,
+                       max_pos_err=err, z=(c_state["position"][2], s_state["position"][2]))
+            edge_rows.append(row)
+            print("EDGE", json.dumps(row), flush=True)
     finally:
         chrome.close()
         sim.close()
@@ -223,9 +245,11 @@ def parity(args):
                    mean_scrolled_ssim=float(np.mean([r["ssim"] for r in rows[1:]])),
                    mean_scrolled_iou=float(np.mean([r["iou"] for r in rows[1:]])),
                    parked_vs_hovering=hover)
-    (args.out/"parity.json").write_text(json.dumps(dict(summary=summary, rows=rows), indent=2))
+    (args.out/"parity.json").write_text(json.dumps(dict(summary=summary, rows=rows,
+                                                        edge_rows=edge_rows), indent=2))
     print("SUMMARY", json.dumps(summary), flush=True)
-    assert all(r["state_ok"] for r in rows), "backend states diverged"
+    assert all(r["state_ok"] for r in rows + edge_rows), "backend states diverged"
+    assert edge_rows and edge_rows[-1]["z"][0] == ng["upper"][2] - 0.5, "no clamp at the top"
     assert all(r["chrome_settled"] for r in rows), "Chrome did not settle"
     assert all(r.get("chrome_changed", True) and r.get("sim_changed", True) for r in rows), \
         "a wheel step did not change the 2D pane"

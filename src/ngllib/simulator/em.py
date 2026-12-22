@@ -12,6 +12,7 @@ so repointing it can no longer leave the simulator on a different dataset.
 
 from __future__ import annotations
 
+import functools
 import os
 from dataclasses import dataclass
 
@@ -47,6 +48,27 @@ class Source:
         from .pane2d import CALIBRATED_DATASET
 
         return cls(CALIBRATED_DATASET, cache_dir)
+
+
+@functools.lru_cache(maxsize=None)
+def coordinate_bounds(source: Source) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """NG's global coordinate-space bounds, (lower, upper) in the dataset's
+    voxel units: the union of the image and segmentation layers' scale-0 boxes
+    (`voxel_offset` .. `voxel_offset + size`, resolution-scaled). The wheel
+    clamps to these (`state.wheel_scroll`). Two info reads, once per source."""
+    from cloudvolume import CloudVolume
+
+    voxel = source.voxel_nm
+    lower = np.full(3, np.inf)
+    upper = np.full(3, -np.inf)
+    for url in (source.dataset.em_url, source.dataset.seg_url):
+        scale = CloudVolume(url, use_https=True, progress=False).info["scales"][0]
+        res = np.asarray(scale["resolution"], dtype=np.float64)
+        offset = np.asarray(scale.get("voxel_offset", (0, 0, 0)), dtype=np.float64)
+        size = np.asarray(scale["size"], dtype=np.float64)
+        lower = np.minimum(lower, offset * res / voxel)
+        upper = np.maximum(upper, (offset + size) * res / voxel)
+    return tuple(lower.tolist()), tuple(upper.tolist())
 
 
 class EMTiles:

@@ -61,6 +61,7 @@ from .colors import segment_color
 from .em import (
     MeshStore,
     Source,
+    coordinate_bounds,
     unpack_ids,
     worker_em_plane,
     worker_ids,
@@ -454,7 +455,8 @@ class SimulatorRenderer:
         if y < PANEL_TOP_CLICK:
             return
         pane = "3d" if x >= CSS_PANE else "2d"
-        self._state = S.wheel_scroll(self._state, pane, direction, "Shift" in modifiers)
+        self._state = S.wheel_scroll(self._state, pane, direction, "Shift" in modifiers,
+                                     bounds=coordinate_bounds(self.source))
 
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         first = self._block_next
