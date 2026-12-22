@@ -261,8 +261,12 @@ READ_JS = """() => { const s = viewer.state.toJSON();
     return {schema: 'current', position: s.position, crossSectionScale: s.crossSectionScale,
             projectionScale: s.projectionScale};
   const nav = s.navigation || {};
+  const num = (...v) => v.find(x => typeof x === 'number');
   return {schema: 'legacy', position: nav.pose.position.voxelCoordinates,
-          crossSectionScale: nav.zoomFactor, projectionScale: s.perspectiveZoom}; }"""
+          crossSectionScale: num(nav.zoomFactor, s.zoomFactor, s.crossSectionScale),
+          projectionScale: num(s.perspectiveZoom, nav.perspectiveZoom, s.projectionScale)}; }"""
+STATE_KEYS_JS = """() => { const s = viewer.state.toJSON(); const o = {...s}; delete o.layers;
+  return JSON.stringify(o).slice(0, 2000); }"""
 PANELS_JS = """() => Array.from(document.querySelectorAll('.neuroglancer-rendered-data-panel'))
   .map(e => e.getBoundingClientRect()).filter(r => r.width > 50 && r.height > 50)
   .map(r => ({x: r.x, y: r.y, w: r.width, h: r.height})).sort((a, b) => a.x - b.x)"""
@@ -284,8 +288,11 @@ VIEWER_CASES = (("wheel_up", -100, ()), ("wheel_down", 100, ()), ("wheel_up_3px"
 
 def classify(before, after):
     dpos = [a - b for a, b in zip(after["position"], before["position"])]
-    xs = after["crossSectionScale"] / before["crossSectionScale"]
-    ps = after["projectionScale"] / before["projectionScale"]
+
+    def ratio(k):
+        return after[k] / before[k] if before.get(k) and after.get(k) else 1.0
+
+    xs, ps = ratio("crossSectionScale"), ratio("projectionScale")
     effects = []
     if any(abs(d) > 1e-6 for d in dpos):
         effects.append("move " + ",".join(f"{d:+.3g}" for d in dpos))
@@ -325,6 +332,7 @@ def viewers(args):
                 page.keyboard.press("Escape")
                 panels = page.evaluate(PANELS_JS)
                 print("VIEWER", name, "panels", panels, "title", page.title(), flush=True)
+                print("STATE", name, page.evaluate(STATE_KEYS_JS), flush=True)
                 assert len(panels) == 2, f"{name}: expected the xy-3d two-panel layout"
                 for pane, box in zip(("2d", "3d"), panels):
                     cx, cy = box["x"] + box["w"] / 2, box["y"] + box["h"] / 2
@@ -342,6 +350,8 @@ def viewers(args):
                         page.mouse.move(0, 0)
                         row = dict(viewer=name, pane=pane, case=case, deltaY=dy,
                                    schema=before["schema"],
+                                   scales_read=[before.get("crossSectionScale"),
+                                                before.get("projectionScale")],
                                    on_panel=unblock["onPanel"], unblocked=unblock["removed"],
                                    **classify(before, after))
                         rows.append(row)
