@@ -137,7 +137,6 @@ def test_wheel_scroll_2d_moves_one_slice_and_snaps_only_z():
     assert st["position"] == [100.3, 200.7, 30.2]          # pure
     down = S.wheel_scroll(up, "2d", -1)
     assert down["position"][2] == 30.5
-    assert S.wheel_scroll(up, "2d", -1, shift=True)["position"][2] == 21.5
     assert S.wheel_scroll(st, "2d", +1, voxel_center_at_integer=True)["position"][2] == 31.0
     with pytest.raises(ValueError):
         S.wheel_scroll(st, "2d", 0)
@@ -148,7 +147,7 @@ def test_wheel_scroll_clamps_to_bounds_before_snapping():
     bounds = ([0, 0, 0], [10, 10, 100])
     assert S.wheel_scroll(st, "2d", +1, bounds=bounds)["position"][2] == 99.5   # min(100.5, 99)
     low = _state(position=[0.0, 0.0, 0.5])
-    assert S.wheel_scroll(low, "2d", -1, shift=True, bounds=bounds)["position"][2] == 0.5
+    assert S.wheel_scroll(low, "2d", -1, bounds=bounds)["position"][2] == 0.5
 
 
 def test_wheel_scroll_3d_follows_the_projection_orientation():

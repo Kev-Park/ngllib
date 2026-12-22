@@ -4,10 +4,13 @@ required (hardware Chrome; the simulator renders with EGL).
 
     semantics  raw Playwright wheel events in Chrome; every case's state is
                compared with the shared-math prediction (sign-only delta,
-               shift = 10, voxel snap, 3D view axis, toolbar no-op, bounds)
-    parity     the same wheel action dict stepped through Environment on both
-               backends: states must match at every step and the scrolled 2D
-               pane must keep the start state's image agreement
+               voxel snap, 3D view axis, toolbar no-op, bounds)
+    parity     wheel_up / wheel_down action dicts stepped through Environment on
+               both backends: states must match at every step and the scrolled
+               2D pane must keep the start state's image agreement
+    viewers    what plain and Ctrl wheel notches do in each pane of three
+               Neuroglancer deployments (bundled fork, ngl.flywire.ai, upstream
+               demo); informational, no prediction
 """
 from __future__ import annotations
 
@@ -97,54 +100,46 @@ def semantics(args):
         vcai = coords["voxelCenterAtIntegerCoordinates"]
         assert len(set(vcai)) == 1, f"mixed voxel-centre conventions {vcai}"
 
-        def wheel(x, y, dy, shift=False, notches=1):
+        def wheel(x, y, dy, notches=1):
             box = r.page.locator(".neuroglancer-layer-group-viewer").bounding_box()
             r.page.mouse.move(box["x"] + x, box["y"] + y)
-            if shift:
-                r.page.keyboard.down("Shift")
             for _ in range(notches):
                 r.page.mouse.wheel(0, dy)
-            if shift:
-                r.page.keyboard.up("Shift")
             r.page.wait_for_timeout(300)
 
         frac = [base["position"][0] + 0.3, base["position"][1] + 0.7, base["position"][2] + 0.2]
         oblique = S.normalized_quaternion([0.3, 0.2, 0.1, 0.93])
-        top = [frac[0], frac[1], upper[2] - 1.3] if math.isfinite(upper[2]) else None
         cases = [
-            # name, x, y, dy, shift, notches, pane, start overrides
-            ("2d_up", 450, 450, -100, False, 1, "2d", {}),
-            ("2d_down", 450, 450, 100, False, 1, "2d", {}),
-            ("2d_small_delta", 450, 450, -3, False, 1, "2d", {}),
-            ("2d_huge_delta", 450, 450, -2000, False, 1, "2d", {}),
-            ("2d_off_centre", 80, 820, 100, False, 1, "2d", {}),
-            ("2d_shift_up", 450, 450, -100, True, 1, "2d", {}),
-            ("2d_shift_down", 450, 450, 100, True, 1, "2d", {}),
-            ("2d_five_notches", 450, 450, -100, False, 5, "2d", {}),
-            ("toolbar_noop", 450, 10, -100, False, 1, None, {}),
-            ("3d_up_start_orientation", 1350, 450, -100, False, 1, "3d", {}),
-            ("3d_down_identity", 1350, 450, 100, False, 1, "3d",
+            # name, x, y, dy, notches, pane, start overrides
+            ("2d_up", 450, 450, -100, 1, "2d", {}),
+            ("2d_down", 450, 450, 100, 1, "2d", {}),
+            ("2d_small_delta", 450, 450, -3, 1, "2d", {}),
+            ("2d_huge_delta", 450, 450, -2000, 1, "2d", {}),
+            ("2d_off_centre", 80, 820, 100, 1, "2d", {}),
+            ("2d_five_notches", 450, 450, -100, 5, "2d", {}),
+            ("toolbar_noop", 450, 10, -100, 1, None, {}),
+            ("3d_up_start_orientation", 1350, 450, -100, 1, "3d", {}),
+            ("3d_down_identity", 1350, 450, 100, 1, "3d",
              {"projectionOrientation": list(S.IDENTITY_QUAT)}),
-            ("3d_shift_up_oblique", 1350, 450, -100, True, 1, "3d",
-             {"projectionOrientation": oblique}),
+            ("3d_up_oblique", 1350, 450, -100, 3, "3d", {"projectionOrientation": oblique}),
         ]
-        if top is not None:
-            cases.append(("2d_shift_up_at_upper_bound", 450, 450, -100, True, 1, "2d",
-                          {"position": top}))
+        if math.isfinite(upper[2]):
+            cases.append(("2d_up_at_upper_bound", 450, 450, -100, 3, "2d",
+                          {"position": [frac[0], frac[1], upper[2] - 1.3]}))
         if math.isfinite(lower[2]):
-            cases.append(("2d_shift_down_at_lower_bound", 450, 450, 100, True, 1, "2d",
-                          {"position": [frac[0], frac[1], lower[2] + 2.2]}))
-        for name, x, y, dy, shift, notches, pane, over in cases:
+            cases.append(("2d_down_at_lower_bound", 450, 450, 100, 3, "2d",
+                          {"position": [frac[0], frac[1], lower[2] + 1.2]}))
+        for name, x, y, dy, notches, pane, over in cases:
             start = {**base, "position": frac, **over}
             r.reset_to(start)
             r.page.wait_for_timeout(500)
             before, _ = r.observe()
-            wheel(x, y, dy, shift, notches)
+            wheel(x, y, dy, notches)
             after, frame = r.observe()
             predicted = before
             if pane is not None:
                 for _ in range(notches):
-                    predicted = S.wheel_scroll(predicted, pane, -1 if dy > 0 else 1, shift,
+                    predicted = S.wheel_scroll(predicted, pane, -1 if dy > 0 else 1,
                                                bounds=(lower, upper),
                                                voxel_center_at_integer=bool(vcai[0]))
             ok, err = same_state(after, predicted)
@@ -170,17 +165,16 @@ def parity(args):
     chrome = Environment(backend=ChromeRenderer(**GEOMETRY, screenshot_format="png"))
     sim = Environment(backend=SimulatorRenderer(**GEOMETRY, pane_mode="fresh"))
 
-    def act(x, y, up, shift=False):
-        return {"action_type": S.WHEEL_ACTION, "mouse_xy": np.asarray([x, y], np.float32),
-                "modifiers": np.asarray([int(shift), 0, 0], np.int8),
-                "wheel": 0 if up else 1, "delta_pos": np.zeros(3, np.float32),
+    def act(x, y, up):
+        return {"action_type": 4 if up else 5, "mouse_xy": np.asarray([x, y], np.float32),
+                "modifiers": np.zeros(3, np.int8), "delta_pos": np.zeros(3, np.float32),
                 "delta_xs_scale": np.zeros(1, np.float32), "delta_orient": np.zeros(4, np.float32),
                 "delta_proj_scale": np.zeros(1, np.float32)}
 
     steps = [("start", None), ("2d_up", act(450, 450, True)), ("2d_up", act(450, 450, True)),
-             ("2d_up", act(300, 600, True)), ("2d_shift_down", act(450, 450, False, True)),
+             ("2d_up", act(300, 600, True)), ("2d_down", act(450, 450, False)),
              ("3d_up", act(1350, 450, True)), ("2d_down", act(450, 450, False)),
-             ("2d_shift_up", act(450, 450, True, True))]
+             ("2d_up", act(450, 450, True))]
     rows, edge_rows = [], []
     try:
         chrome.reset()
@@ -222,17 +216,17 @@ def parity(args):
         Image.fromarray(np.concatenate([prev[0][:, :450], hover_frame[:, :450]], axis=1)).save(
             args.out/"hover_parked_vs_hovering.png")
         print("HOVER", json.dumps(hover), flush=True)
-        # Both backends clamp at the volume's top: two shift notches from 3.3
+        # Both backends clamp at the volume's top: three notches from 1.3
         # slices below the upper bound must land on the same last slice.
         p0 = start["position"]
-        edge = {**start, "position": [p0[0], p0[1], ng["upper"][2] - 3.3]}
+        edge = {**start, "position": [p0[0], p0[1], ng["upper"][2] - 1.3]}
         chrome.reset(options={"state": edge})
         sim.reset(options={"state": edge})
-        for k in range(2):
-            c_state = chrome.step(act(450, 450, True, True))[4]["json_state"]
-            s_state = sim.step(act(450, 450, True, True))[4]["json_state"]
+        for k in range(3):
+            c_state = chrome.step(act(450, 450, True))[4]["json_state"]
+            s_state = sim.step(act(450, 450, True))[4]["json_state"]
             ok, err = same_state(c_state, s_state)
-            row = dict(step=f"edge{k}", name="2d_shift_up_at_upper_bound", state_ok=ok,
+            row = dict(step=f"edge{k}", name="2d_up_at_upper_bound", state_ok=ok,
                        max_pos_err=err, z=(c_state["position"][2], s_state["position"][2]))
             edge_rows.append(row)
             print("EDGE", json.dumps(row), flush=True)
@@ -257,9 +251,107 @@ def parity(args):
     print("WHEEL-PARITY-PASS", flush=True)
 
 
+DEPLOYMENTS = {"flywire": "https://ngl.flywire.ai/",
+               "upstream": "https://neuroglancer-demo.appspot.com/"}
+READ_JS = """() => { const s = viewer.state.toJSON();
+  return {position: s.position, crossSectionScale: s.crossSectionScale,
+          projectionScale: s.projectionScale}; }"""
+PANELS_JS = """() => Array.from(document.querySelectorAll('.neuroglancer-rendered-data-panel'))
+  .map(e => e.getBoundingClientRect()).filter(r => r.width > 50 && r.height > 50)
+  .map(r => ({x: r.x, y: r.y, w: r.width, h: r.height})).sort((a, b) => a.x - b.x)"""
+# Make sure the wheel lands on the panel: an onboarding overlay (FlyWire's
+# tutorial) would otherwise swallow it. Returns what had to be disabled.
+UNBLOCK_JS = """([x, y]) => { const removed = [];
+  for (let i = 0; i < 8; ++i) {
+    const e = document.elementFromPoint(x, y);
+    if (!e || e.closest('.neuroglancer-rendered-data-panel')) break;
+    removed.push(e.className && e.className.toString ? e.className.toString() : e.tagName);
+    e.style.pointerEvents = 'none';
+  }
+  const e = document.elementFromPoint(x, y);
+  return {removed, onPanel: !!(e && e.closest('.neuroglancer-rendered-data-panel'))}; }"""
+VIEWER_CASES = (("wheel_up", -100, ()), ("wheel_down", 100, ()), ("wheel_up_3px", -3, ()),
+                ("ctrl_wheel_up", -100, ("Control",)), ("ctrl_wheel_up_3px", -3, ("Control",)),
+                ("ctrl_wheel_down", 100, ("Control",)))
+
+
+def classify(before, after):
+    dpos = [a - b for a, b in zip(after["position"], before["position"])]
+    xs = after["crossSectionScale"] / before["crossSectionScale"]
+    ps = after["projectionScale"] / before["projectionScale"]
+    effects = []
+    if any(abs(d) > 1e-6 for d in dpos):
+        effects.append("move " + ",".join(f"{d:+.3g}" for d in dpos))
+    if abs(xs - 1) > 1e-6:
+        effects.append(f"2D zoom x{xs:.4g}")
+    if abs(ps - 1) > 1e-6:
+        effects.append(f"3D zoom x{ps:.4g}")
+    return dict(dpos=dpos, xs_ratio=xs, proj_ratio=ps, effect="; ".join(effects) or "none")
+
+
+def viewers(args):
+    """Plain vs Ctrl wheel, by pane, in three deployments. Only the public EM
+    layer is kept (no auth); a 2-panel xy-3d layout puts the 2D pane left."""
+    import copy
+    from urllib.parse import quote
+
+    from ngllib.chrome import ChromeRenderer
+
+    r = ChromeRenderer(**GEOMETRY, screenshot_format="png")
+    r.open()
+    out = {}
+    try:
+        r.reset_to(r.default_state())
+        base = copy.deepcopy(r._base_state)
+        base["layers"] = [layer for layer in base.get("layers", []) if layer.get("type") == "image"]
+        base["layout"] = "xy-3d"
+        page = r.page
+        for name, prefix in {"bundled": None, **DEPLOYMENTS}.items():
+            rows = []
+            try:
+                if prefix is not None:
+                    page.goto(prefix + "#!" + quote(json.dumps(base)), timeout=90_000)
+                page.wait_for_function(
+                    "() => window.viewer && document.querySelectorAll("
+                    "'.neuroglancer-rendered-data-panel').length >= 2", timeout=90_000)
+                page.wait_for_timeout(6000)
+                page.keyboard.press("Escape")
+                panels = page.evaluate(PANELS_JS)
+                print("VIEWER", name, "panels", panels, "title", page.title(), flush=True)
+                assert len(panels) == 2, f"{name}: expected the xy-3d two-panel layout"
+                for pane, box in zip(("2d", "3d"), panels):
+                    cx, cy = box["x"] + box["w"] / 2, box["y"] + box["h"] / 2
+                    for case, dy, mods in VIEWER_CASES:
+                        unblock = page.evaluate(UNBLOCK_JS, [cx, cy])
+                        page.mouse.move(cx, cy)
+                        before = page.evaluate(READ_JS)
+                        for k in mods:
+                            page.keyboard.down(k)
+                        page.mouse.wheel(0, dy)
+                        for k in mods:
+                            page.keyboard.up(k)
+                        page.wait_for_timeout(500)
+                        after = page.evaluate(READ_JS)
+                        page.mouse.move(0, 0)
+                        row = dict(viewer=name, pane=pane, case=case, deltaY=dy,
+                                   on_panel=unblock["onPanel"], unblocked=unblock["removed"],
+                                   **classify(before, after))
+                        rows.append(row)
+                        print("WHEEL", json.dumps(row), flush=True)
+                page.screenshot(path=str(args.out/f"viewer_{name}.png"))
+            except Exception as e:      # a deployment that will not load is a finding, not a crash
+                rows.append(dict(viewer=name, error=f"{type(e).__name__}: {e}"[:400]))
+                print("VIEWER-ERROR", name, rows[-1]["error"], flush=True)
+            out[name] = rows
+    finally:
+        r.close()
+    (args.out/"viewers.json").write_text(json.dumps(out, indent=2))
+    print("VIEWERS-DONE", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("semantics", "parity"))
+    ap.add_argument("mode", choices=("semantics", "parity", "viewers"))
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)

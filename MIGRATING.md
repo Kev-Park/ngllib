@@ -186,10 +186,9 @@ action = [
 # 0.2: Dict
 import numpy as np
 action = {
-    "action_type":      3,                                          # 0=left, 1=right, 2=double, 3=edit_state, 4=wheel
-    "mouse_xy":         np.array([100, 100], dtype=np.float32),     # consumed when action_type in {0,1,2,4}
-    "modifiers":        np.array([0, 0, 0], dtype=np.int8),         # [shift, ctrl, alt]
-    "wheel":            0,                                          # action_type == 4: 0=up, 1=down
+    "action_type":      3,                                          # 0=left, 1=right, 2=double, 3=edit_state, 4=wheel_up, 5=wheel_down
+    "mouse_xy":         np.array([100, 100], dtype=np.float32),     # consumed when action_type in {0,1,2,4,5}
+    "modifiers":        np.array([0, 0, 0], dtype=np.int8),         # [shift, ctrl, alt]; clicks only
     "delta_pos":        np.array([10, 0, 0], dtype=np.float32),     # consumed when action_type == 3
     "delta_xs_scale":   np.array([0], dtype=np.float32),
     "delta_orient":     np.array([0.2, 0, 0], dtype=np.float32),    # length 3 (euler) or 4 (quaternion)
@@ -197,19 +196,20 @@ action = {
 }
 ```
 
-The `Discrete(5)` `action_type` makes the verbs mutually exclusive at the
+The `Discrete(6)` `action_type` makes the verbs mutually exclusive at the
 space level — no more "what happens if both left_click=1 and json_change=1?"
 ambiguity.
 
-`action_type` 4 (added with `slice-scroll`) is one mouse-wheel notch over the
-panel under `mouse_xy`, as Neuroglancer binds it on every data panel
-(`z+1-via-wheel`): it steps the position one slice along that panel's view
-axis — the xy section's z in the 2D pane, the camera axis in the 3D pane —
-then snaps the moved coordinates to voxel centres. Neuroglancer reads only the
-wheel's sign, so the action has no magnitude; Shift makes it 10 slices, and
-Ctrl/Alt are dropped (their wheel bindings zoom and change depth range). See
+`action_type` 4 / 5 (`wheel_up` / `wheel_down`, added with `slice-scroll`) is
+one plain mouse-wheel notch over the panel under `mouse_xy`, as Neuroglancer
+binds it on every data panel (`z+1-via-wheel`): it steps the position one
+slice along that panel's view axis — the xy section's z in the 2D pane, the
+camera axis in the 3D pane — then snaps the moved coordinates to voxel centres
+and clamps to the volume. Neuroglancer reads only the wheel's sign, so the
+action has no magnitude, and `modifiers` are not read: the modifier chords
+(Shift x10, Ctrl zoom, Alt depth range) are deliberately not actions. See
 `state.wheel_scroll`. Code that builds its own action dicts needs no change
-unless it emits `action_type` 4. The relevant parameter fields per type are documented in
+unless it emits `action_type` 4 or 5. The relevant parameter fields per type are documented in
 `Environment._apply_actions`.
 
 If your existing code emits the 17-vec flat list, write a small `ActionWrapper`

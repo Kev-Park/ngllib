@@ -10,7 +10,8 @@
 #SBATCH --exclude=sarekl15-3,sarekl15-6,sarekl16-4,sarekl15-8,sarekl16-2,sarekl15-5
 #SBATCH --time=00:25:00
 #SBATCH --output=/scratch/kp0374/ngllib-agent/slurm_outputs/wheel-scroll-%j.out
-# Wheel-scroll gate: unit tests, then probe_wheel_scroll.py semantics + parity.
+# Wheel-scroll gate: unit tests, probe_wheel_scroll.py semantics + parity, then the
+# cross-deployment comparison (viewers; informational).
 # NGLLIB selects the checkout under test (default: the production checkout).
 set -uo pipefail
 ROOT=/scratch/kp0374
@@ -27,4 +28,5 @@ tail -3 "$OUT/tests.log"
 echo TESTS-OK
 "$PY" "$NGLLIB/scripts/probe_wheel_scroll.py" semantics --out "$OUT" || echo SEMANTICS-FAILED
 "$PY" "$NGLLIB/scripts/probe_wheel_scroll.py" parity --out "$OUT" || echo PARITY-FAILED
+"$PY" "$NGLLIB/scripts/probe_wheel_scroll.py" viewers --out "$OUT" || echo VIEWERS-FAILED
 echo WHEEL-DONE

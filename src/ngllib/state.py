@@ -143,10 +143,10 @@ def apply_state_edit(state: dict[str, Any], action: dict[str, Any],
     return st
 
 
-# Slices per wheel notch: NG binds `at:wheel` -> z+1-via-wheel and
-# `at:shift+wheel` -> z+10-via-wheel on every data panel.
+# Slices per wheel notch: NG binds a plain `at:wheel` to z+1-via-wheel on
+# every data panel. (Its modifier variants -- shift x10, ctrl zoom, alt depth
+# range -- are key chords, deliberately not actions.)
 WHEEL_SLICES = 1
-SHIFT_WHEEL_SLICES = 10
 
 
 def _snap_to_voxel(value: float, voxel_center_at_integer: bool) -> float:
@@ -172,21 +172,21 @@ def wheel_axis(pane: Literal["2d", "3d"], state: dict[str, Any]) -> np.ndarray:
 
 
 def wheel_scroll(state: dict[str, Any], pane: Literal["2d", "3d"], direction: int,
-                 shift: bool = False, *, bounds: tuple[Iterable[float], Iterable[float]] | None = None,
+                 *, bounds: tuple[Iterable[float], Iterable[float]] | None = None,
                  voxel_center_at_integer: bool = False) -> dict[str, Any]:
-    """One wheel notch over a data panel (NG `z+1-via-wheel` /
-    `z+10-via-wheel`, rendered_data_panel.ts).
+    """One plain wheel notch over a data panel (NG `z+1-via-wheel`,
+    rendered_data_panel.ts).
 
     NG reads only the SIGN of the wheel delta: `direction` +1 is wheel up
     (deltaY < 0), which moves +1 slice along the panel's view axis; -1 is wheel
-    down. Shift makes it 10 slices. Each nonzero component of the move is then
+    down. Each nonzero component of the move is then
     clamped to the coordinate-space bounds (`[lower, upper - 1]`, `bounds` as
     (lower, upper) per dimension, None = unbounded) and snapped to a voxel
     centre; components that did not move keep their exact value.
     """
     if direction not in (1, -1):
         raise ValueError(f"direction must be +1 or -1; got {direction!r}")
-    amount = (SHIFT_WHEEL_SLICES if shift else WHEEL_SLICES) * direction
+    amount = WHEEL_SLICES * direction
     step = wheel_axis(pane, state) * np.float32(amount)
     st = copy.deepcopy(state)
     pos = [float(v) for v in st["position"]]
@@ -243,6 +243,5 @@ def modifiers_to_str(modifiers: Iterable[Any]) -> str:
 
 
 CLICK_KINDS = {0: "left_click", 1: "right_click", 2: "double_click"}
-WHEEL_ACTION = 4
-# action["wheel"] -> direction (+1 = wheel up, deltaY < 0).
-WHEEL_DIRECTIONS = (1, -1)
+# action_type -> wheel direction (+1 = wheel up, deltaY < 0).
+WHEEL_KINDS = {4: 1, 5: -1}

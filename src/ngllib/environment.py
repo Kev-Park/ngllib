@@ -256,15 +256,15 @@ class Environment(gym.Env):
                 if self.verbose:
                     logger.info("state edit -> pos=%s", new_state["position"])
                 self._renderer.set_state(new_state)
-            elif action_type == S.WHEEL_ACTION:
+            elif action_type in S.WHEEL_KINDS:
+                # A plain notch: `modifiers` are not read (no key chords).
                 x, y = (float(v) for v in action["mouse_xy"])
-                direction = S.WHEEL_DIRECTIONS[int(action["wheel"])]
-                mods = S.modifiers_to_str(action["modifiers"])
+                direction = S.WHEEL_KINDS[action_type]
                 if self.verbose:
-                    logger.info("wheel %+d at (%.1f, %.1f) modifiers=%r", direction, x, y, mods)
-                self._renderer.wheel(x, y, direction, mods)
+                    logger.info("wheel %+d at (%.1f, %.1f)", direction, x, y)
+                self._renderer.wheel(x, y, direction)
             else:
-                raise ValueError(f"action_type must be 0-4; got {action_type}")
+                raise ValueError(f"action_type must be 0-5; got {action_type}")
             st, image = self._renderer.observe()
         except RendererError:
             # The renderer has already done its own recovery bookkeeping; the
@@ -361,17 +361,14 @@ class Environment(gym.Env):
         orient_dim = 3 if self.orientation == "euler" else 4
         return spaces.Dict(
             {
-                # 0=left, 1=right, 2=double, 3=edit_state, 4=wheel
-                "action_type": spaces.Discrete(5),
+                # 0=left, 1=right, 2=double, 3=edit_state, 4=wheel_up, 5=wheel_down
+                "action_type": spaces.Discrete(6),
                 "mouse_xy": spaces.Box(
                     low=np.array([0, 0], dtype=np.float32),
                     high=np.array([W, H], dtype=np.float32),
                     dtype=np.float32,
                 ),
-                "modifiers": spaces.MultiBinary(3),  # [shift, ctrl, alt]
-                # action_type 4: 0 = wheel up (+1 slice), 1 = wheel down (-1 slice)
-                # along the view axis of the panel under mouse_xy; shift = 10 slices.
-                "wheel": spaces.Discrete(2),
+                "modifiers": spaces.MultiBinary(3),  # [shift, ctrl, alt]; clicks only
                 "delta_pos": spaces.Box(low=-np.inf, high=np.inf, shape=(3,), dtype=np.float32),
                 "delta_xs_scale": spaces.Box(
                     low=-np.inf, high=np.inf, shape=(1,), dtype=np.float32),

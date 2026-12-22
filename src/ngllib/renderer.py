@@ -140,10 +140,10 @@ class Renderer(Protocol):
         double_click} at CSS pixel (x, y) with modifier keys (\"Shift, Ctrl\"
         form), and apply what Neuroglancer does in response."""
 
-    def wheel(self, x: float, y: float, direction: int, modifiers: str) -> None:
-        """One mouse-wheel notch at CSS pixel (x, y): `direction` +1 = wheel up
-        (deltaY < 0), -1 = down. Only Shift is delivered (10 slices instead of
-        1); Ctrl/Alt are dropped. See `state.wheel_scroll`."""
+    def wheel(self, x: float, y: float, direction: int) -> None:
+        """One plain mouse-wheel notch at CSS pixel (x, y), no modifier keys:
+        `direction` +1 = wheel up (deltaY < 0), -1 = down. See
+        `state.wheel_scroll`."""
 
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         """(authoritative NglState, captured frame of shape layout.frame_shape)."""
