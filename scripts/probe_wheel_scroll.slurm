@@ -26,7 +26,8 @@ echo "WHEEL node=$(hostname) ngllib=$NGLLIB rev=$(git -C "$NGLLIB" rev-parse --s
 "$PY" -m pytest "$NGLLIB/tests" -q > "$OUT/tests.log" 2>&1 || { tail -60 "$OUT/tests.log"; echo TESTS-FAILED; exit 1; }
 tail -3 "$OUT/tests.log"
 echo TESTS-OK
-"$PY" "$NGLLIB/scripts/probe_wheel_scroll.py" semantics --out "$OUT" || echo SEMANTICS-FAILED
-"$PY" "$NGLLIB/scripts/probe_wheel_scroll.py" parity --out "$OUT" || echo PARITY-FAILED
-"$PY" "$NGLLIB/scripts/probe_wheel_scroll.py" viewers --out "$OUT" || echo VIEWERS-FAILED
+# WHEEL_MODES picks a subset of the probe modes, e.g. WHEEL_MODES=viewers.
+for mode in ${WHEEL_MODES:-semantics parity viewers}; do
+  "$PY" "$NGLLIB/scripts/probe_wheel_scroll.py" "$mode" --out "$OUT" || echo "${mode^^}-FAILED"
+done
 echo WHEEL-DONE

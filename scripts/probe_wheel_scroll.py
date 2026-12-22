@@ -253,9 +253,16 @@ def parity(args):
 
 DEPLOYMENTS = {"flywire": "https://ngl.flywire.ai/",
                "upstream": "https://neuroglancer-demo.appspot.com/"}
+# Current NG serializes position / crossSectionScale / projectionScale at top
+# level; FlyWire's older fork uses the legacy navigation.pose / zoomFactor /
+# perspectiveZoom form. Only ratios and deltas are compared, so either works.
 READ_JS = """() => { const s = viewer.state.toJSON();
-  return {position: s.position, crossSectionScale: s.crossSectionScale,
-          projectionScale: s.projectionScale}; }"""
+  if (s.position !== undefined)
+    return {schema: 'current', position: s.position, crossSectionScale: s.crossSectionScale,
+            projectionScale: s.projectionScale};
+  const nav = s.navigation || {};
+  return {schema: 'legacy', position: nav.pose.position.voxelCoordinates,
+          crossSectionScale: nav.zoomFactor, projectionScale: s.perspectiveZoom}; }"""
 PANELS_JS = """() => Array.from(document.querySelectorAll('.neuroglancer-rendered-data-panel'))
   .map(e => e.getBoundingClientRect()).filter(r => r.width > 50 && r.height > 50)
   .map(r => ({x: r.x, y: r.y, w: r.width, h: r.height})).sort((a, b) => a.x - b.x)"""
@@ -334,6 +341,7 @@ def viewers(args):
                         after = page.evaluate(READ_JS)
                         page.mouse.move(0, 0)
                         row = dict(viewer=name, pane=pane, case=case, deltaY=dy,
+                                   schema=before["schema"],
                                    on_panel=unblock["onPanel"], unblocked=unblock["removed"],
                                    **classify(before, after))
                         rows.append(row)
