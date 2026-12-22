@@ -128,3 +128,43 @@ def test_state_edit_applies_the_2d_zoom_rule():
     # The rejected zoom keeps its previous value; the rest of the edit applies.
     assert out["crossSectionScale"] == 2.0
     assert out["position"][0] == 2.0
+
+
+def test_wheel_scroll_2d_moves_one_slice_and_snaps_only_z():
+    st = _state(position=[100.3, 200.7, 30.2])
+    up = S.wheel_scroll(st, "2d", +1)
+    assert up["position"] == [100.3, 200.7, 31.5]          # floor(31.2) + 0.5
+    assert st["position"] == [100.3, 200.7, 30.2]          # pure
+    down = S.wheel_scroll(up, "2d", -1)
+    assert down["position"][2] == 30.5
+    assert S.wheel_scroll(up, "2d", -1, shift=True)["position"][2] == 21.5
+    assert S.wheel_scroll(st, "2d", +1, voxel_center_at_integer=True)["position"][2] == 31.0
+    with pytest.raises(ValueError):
+        S.wheel_scroll(st, "2d", 0)
+
+
+def test_wheel_scroll_clamps_to_bounds_before_snapping():
+    st = _state(position=[0.0, 0.0, 99.5])
+    bounds = ([0, 0, 0], [10, 10, 100])
+    assert S.wheel_scroll(st, "2d", +1, bounds=bounds)["position"][2] == 99.5   # min(100.5, 99)
+    low = _state(position=[0.0, 0.0, 0.5])
+    assert S.wheel_scroll(low, "2d", -1, shift=True, bounds=bounds)["position"][2] == 0.5
+
+
+def test_wheel_scroll_3d_follows_the_projection_orientation():
+    # identity / rotation about z: the view axis is +z exactly, x and y untouched
+    st = _state(position=[100.3, 200.7, 30.2])
+    assert S.wheel_scroll(st, "3d", +1)["position"] == [100.3, 200.7, 31.5]
+    rz = [0.0, 0.0, math.sin(0.4), math.cos(0.4)]
+    assert S.wheel_scroll(_state(position=[100.3, 200.7, 30.2], projectionOrientation=rz),
+                          "3d", +1)["position"] == [100.3, 200.7, 31.5]
+    # 90 deg about y: view axis -> +x, so only x moves
+    ry = [0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)]
+    axis = S.wheel_axis("3d", {"projectionOrientation": ry})
+    assert np.allclose(axis, [1, 0, 0], atol=1e-6)
+    moved = S.wheel_scroll(_state(position=[100.3, 200.7, 30.2], projectionOrientation=ry), "3d", +1)
+    assert moved["position"][0] == 101.5
+    # y is exactly zero on this axis; z may pick up float32 noise, which (as in NG)
+    # snaps it to its voxel centre without leaving the voxel
+    assert moved["position"][1] == 200.7 and moved["position"][2] in (30.2, 30.5)
+    assert S.wheel_axis("2d", {"projectionOrientation": ry}).tolist() == [0, 0, 1]

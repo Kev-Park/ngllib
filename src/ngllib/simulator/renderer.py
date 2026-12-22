@@ -447,6 +447,15 @@ class SimulatorRenderer:
                 st["position"][1] + (y - PANEL_CY_CLICK) * xs,
                 st["position"][2]])
 
+    def wheel(self, x: float, y: float, direction: int, modifiers: str) -> None:
+        """NG `at:wheel` / `at:shift+wheel` on a data panel: step the position
+        along that panel's view axis (`state.wheel_scroll`). Same panel hit
+        test as `click`; Ctrl/Alt are dropped as Chrome drops them."""
+        if y < PANEL_TOP_CLICK:
+            return
+        pane = "3d" if x >= CSS_PANE else "2d"
+        self._state = S.wheel_scroll(self._state, pane, direction, "Shift" in modifiers)
+
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         first = self._block_next
         self._block_next = False

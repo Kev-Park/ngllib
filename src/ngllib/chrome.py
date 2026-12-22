@@ -440,6 +440,10 @@ class ChromeRenderer:
     def click(self, kind: str, x: float, y: float, modifiers: str) -> None:
         self._step_call(lambda: self._action_handler.execute_click(x, y, kind, modifiers))
 
+    def wheel(self, x: float, y: float, direction: int, modifiers: str) -> None:
+        shift = "Shift" in modifiers
+        self._step_call(lambda: self._action_handler.execute_wheel(x, y, direction, shift))
+
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         viewer_json, image = self._step_call(self._gather)
         self._consecutive_step_failures = 0  # a clean observation ends the streak

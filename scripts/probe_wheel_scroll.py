@@ -1,0 +1,246 @@
+"""Mouse-wheel slice scrolling: real Neuroglancer vs `state.wheel_scroll`, then
+Chrome vs simulator through the environment's wheel action. GPU allocation
+required (hardware Chrome; the simulator renders with EGL).
+
+    semantics  raw Playwright wheel events in Chrome; every case's state is
+               compared with the shared-math prediction (sign-only delta,
+               shift = 10, voxel snap, 3D view axis, toolbar no-op, bounds)
+    parity     the same wheel action dict stepped through Environment on both
+               backends: states must match at every step and the scrolled 2D
+               pane must keep the start state's image agreement
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from ngllib import state as S
+from ngllib.simulator import pane2d
+
+GEOMETRY = dict(window_size=(1800, 900), capture_scale=0.5, left_pane=True, right_pane=True)
+POS_TOL = 1e-3          # Chrome reads back float32 positions
+COORDS_JS = """() => {
+  const b = viewer.navigationState.pose.position.coordinateSpace.value.bounds;
+  const fin = v => Number.isFinite(v) ? v : null;
+  return {lower: Array.from(b.lowerBounds, fin), upper: Array.from(b.upperBounds, fin),
+          voxelCenterAtIntegerCoordinates: Array.from(b.voxelCenterAtIntegerCoordinates)};
+}"""
+
+
+def scores(a, b):
+    """Left (2D) pane agreement on the UI-masked capture: colour-mask IoU and
+    16x16 block SSIM, as in probe_label_resolution."""
+    a, b = pane2d.mask_ui(a)[:, :450], pane2d.mask_ui(b)[:, :450]
+    ca = np.ptp(a.astype(np.int16), axis=2) > 25
+    cb = np.ptp(b.astype(np.int16), axis=2) > 25
+    ga, gb = a.mean(2), b.mean(2)
+    h, w = (ga.shape[0] // 16) * 16, (ga.shape[1] // 16) * 16
+    ta = ga[:h, :w].reshape(h//16, 16, w//16, 16).transpose(0, 2, 1, 3).reshape(-1, 256)
+    tb = gb[:h, :w].reshape(h//16, 16, w//16, 16).transpose(0, 2, 1, 3).reshape(-1, 256)
+    ma, mb, va, vb = ta.mean(1), tb.mean(1), ta.var(1), tb.var(1)
+    cov = ((ta-ma[:, None])*(tb-mb[:, None])).mean(1)
+    c1, c2 = (0.01*255)**2, (0.03*255)**2
+    ssim = ((2*ma*mb+c1)*(2*cov+c2)/((ma*ma+mb*mb+c1)*(va+vb+c2))).mean()
+    return dict(iou=float((ca & cb).sum()/max(1, (ca | cb).sum())), ssim=float(ssim))
+
+
+def same_state(a, b):
+    """Positions within float32 readback; everything else exactly as NG keeps it."""
+    pos = max(abs(x - y) for x, y in zip(a["position"], b["position"]))
+    ok = (pos <= POS_TOL
+          and math.isclose(a["crossSectionScale"], b["crossSectionScale"], rel_tol=1e-6)
+          and math.isclose(a["projectionScale"], b["projectionScale"], rel_tol=1e-6)
+          and np.allclose(a["projectionOrientation"], b["projectionOrientation"], atol=1e-6)
+          and list(a["segments"]) == list(b["segments"]))
+    return ok, pos
+
+
+def assert_hardware(page):
+    gpu = page.evaluate("""() => {const g = viewer.display.gl;
+      return g.getParameter(g.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL)}""")
+    assert "NVIDIA" in gpu and "SwiftShader" not in gpu, gpu
+    return gpu
+
+
+def chrome_settled(r, tries=6):
+    """Observe until two consecutive UI-masked frames agree."""
+    r.page.wait_for_timeout(1500)
+    state, frame = r.observe()
+    for _ in range(tries):
+        r.page.wait_for_timeout(1500)
+        state, later = r.observe()
+        if np.array_equal(pane2d.mask_ui(frame), pane2d.mask_ui(later)):
+            return state, later, True
+        frame = later
+    return state, frame, False
+
+
+def semantics(args):
+    from ngllib.chrome import ChromeRenderer
+
+    r = ChromeRenderer(**GEOMETRY, screenshot_format="png")
+    r.open()
+    rows = []
+    try:
+        base = r.default_state()
+        r.reset_to(base)
+        gpu = assert_hardware(r.page)
+        coords = r.page.evaluate(COORDS_JS)
+        print("COORDS", json.dumps(coords), "GPU", gpu, flush=True)
+        lower = [-math.inf if v is None else v for v in coords["lower"]]
+        upper = [math.inf if v is None else v for v in coords["upper"]]
+        vcai = coords["voxelCenterAtIntegerCoordinates"]
+        assert len(set(vcai)) == 1, f"mixed voxel-centre conventions {vcai}"
+
+        def wheel(x, y, dy, shift=False, notches=1):
+            box = r.page.locator(".neuroglancer-layer-group-viewer").bounding_box()
+            r.page.mouse.move(box["x"] + x, box["y"] + y)
+            if shift:
+                r.page.keyboard.down("Shift")
+            for _ in range(notches):
+                r.page.mouse.wheel(0, dy)
+            if shift:
+                r.page.keyboard.up("Shift")
+            r.page.wait_for_timeout(300)
+
+        frac = [base["position"][0] + 0.3, base["position"][1] + 0.7, base["position"][2] + 0.2]
+        oblique = S.normalized_quaternion([0.3, 0.2, 0.1, 0.93])
+        top = [frac[0], frac[1], upper[2] - 1.3] if math.isfinite(upper[2]) else None
+        cases = [
+            # name, x, y, dy, shift, notches, pane, start overrides
+            ("2d_up", 450, 450, -100, False, 1, "2d", {}),
+            ("2d_down", 450, 450, 100, False, 1, "2d", {}),
+            ("2d_small_delta", 450, 450, -3, False, 1, "2d", {}),
+            ("2d_huge_delta", 450, 450, -2000, False, 1, "2d", {}),
+            ("2d_off_centre", 80, 820, 100, False, 1, "2d", {}),
+            ("2d_shift_up", 450, 450, -100, True, 1, "2d", {}),
+            ("2d_shift_down", 450, 450, 100, True, 1, "2d", {}),
+            ("2d_five_notches", 450, 450, -100, False, 5, "2d", {}),
+            ("toolbar_noop", 450, 10, -100, False, 1, None, {}),
+            ("3d_up_start_orientation", 1350, 450, -100, False, 1, "3d", {}),
+            ("3d_down_identity", 1350, 450, 100, False, 1, "3d",
+             {"projectionOrientation": list(S.IDENTITY_QUAT)}),
+            ("3d_shift_up_oblique", 1350, 450, -100, True, 1, "3d",
+             {"projectionOrientation": oblique}),
+        ]
+        if top is not None:
+            cases.append(("2d_shift_up_at_upper_bound", 450, 450, -100, True, 1, "2d",
+                          {"position": top}))
+        for name, x, y, dy, shift, notches, pane, over in cases:
+            start = dict(base, position=frac, **over)
+            r.reset_to(start)
+            r.page.wait_for_timeout(500)
+            before, _ = r.observe()
+            wheel(x, y, dy, shift, notches)
+            after, frame = r.observe()
+            predicted = before
+            if pane is not None:
+                for _ in range(notches):
+                    predicted = S.wheel_scroll(predicted, pane, -1 if dy > 0 else 1, shift,
+                                               bounds=(lower, upper),
+                                               voxel_center_at_integer=bool(vcai[0]))
+            ok, err = same_state(after, predicted)
+            row = dict(name=name, ok=ok, max_pos_err=err, before=before["position"],
+                       after=after["position"], predicted=predicted["position"])
+            rows.append(row)
+            Image.fromarray(frame).save(args.out/f"semantics_{name}.png")
+            print("SEMANTICS", json.dumps(row), flush=True)
+    finally:
+        r.close()
+    (args.out/"semantics.json").write_text(json.dumps(dict(coords=coords, rows=rows), indent=2))
+    bad = [row["name"] for row in rows if not row["ok"]]
+    assert not bad, f"Neuroglancer disagrees with state.wheel_scroll: {bad}"
+    print("WHEEL-SEMANTICS-PASS", flush=True)
+
+
+def parity(args):
+    from ngllib import Environment
+    from ngllib.chrome import ChromeRenderer
+    from ngllib.simulator import SimulatorRenderer
+
+    pane2d.draw_crosshair = lambda rgb: None        # compare data, not crosshairs
+    chrome = Environment(backend=ChromeRenderer(**GEOMETRY, screenshot_format="png"))
+    sim = Environment(backend=SimulatorRenderer(**GEOMETRY, pane_mode="fresh"))
+
+    def act(x, y, up, shift=False):
+        return {"action_type": S.WHEEL_ACTION, "mouse_xy": np.asarray([x, y], np.float32),
+                "modifiers": np.asarray([int(shift), 0, 0], np.int8),
+                "wheel": 0 if up else 1, "delta_pos": np.zeros(3, np.float32),
+                "delta_xs_scale": np.zeros(1, np.float32), "delta_orient": np.zeros(4, np.float32),
+                "delta_proj_scale": np.zeros(1, np.float32)}
+
+    steps = [("start", None), ("2d_up", act(450, 450, True)), ("2d_up", act(450, 450, True)),
+             ("2d_up", act(300, 600, True)), ("2d_shift_down", act(450, 450, False, True)),
+             ("3d_up", act(1350, 450, True)), ("2d_down", act(450, 450, False)),
+             ("2d_shift_up", act(450, 450, True, True))]
+    rows = []
+    try:
+        chrome.reset()
+        start = chrome.renderer.default_state()
+        assert_hardware(chrome.renderer.page)
+        chrome.renderer.page.evaluate("viewer.showAxisLines.value = false")
+        sim.reset(options={"state": start})
+        prev = None
+        for i, (name, action) in enumerate(steps):
+            if action is not None:
+                chrome.step(action)
+                sim.step(action)
+            c_state, c_frame, stable = chrome_settled(chrome.renderer)
+            s_state, s_frame = sim.renderer.observe()
+            ok, err = same_state(c_state, s_state)
+            row = dict(step=i, name=name, state_ok=ok, max_pos_err=err, chrome_settled=stable,
+                       z=(c_state["position"][2], s_state["position"][2]), **scores(c_frame, s_frame))
+            if prev is not None and name.startswith("2d"):   # the slice really changed
+                row["chrome_changed"] = scores(prev[0], c_frame)["ssim"] < 0.999
+                row["sim_changed"] = scores(prev[1], s_frame)["ssim"] < 0.999
+            prev = (c_frame, s_frame)
+            Image.fromarray(np.concatenate([c_frame[:, :450], s_frame[:, :450]], axis=1)).save(
+                args.out/f"parity_{i:02d}_{name}.png")
+            rows.append(row)
+            print("PARITY", json.dumps(row), flush=True)
+        # What the parked pointer avoids: the same view with the pointer
+        # hovering the 2D pane (NG highlights the segment under it).
+        page = chrome.renderer.page
+        box = page.locator(".neuroglancer-layer-group-viewer").bounding_box()
+        page.mouse.move(box["x"] + 450, box["y"] + 450)
+        _, hover_frame, _ = chrome_settled(chrome.renderer)
+        page.mouse.move(0, 0)
+        hover = scores(prev[0], hover_frame)
+        Image.fromarray(np.concatenate([prev[0][:, :450], hover_frame[:, :450]], axis=1)).save(
+            args.out/"hover_parked_vs_hovering.png")
+        print("HOVER", json.dumps(hover), flush=True)
+    finally:
+        chrome.close()
+        sim.close()
+    base_ssim = rows[0]["ssim"]
+    summary = dict(start_ssim=base_ssim, start_iou=rows[0]["iou"],
+                   min_scrolled_ssim=min(r["ssim"] for r in rows[1:]),
+                   mean_scrolled_ssim=float(np.mean([r["ssim"] for r in rows[1:]])),
+                   mean_scrolled_iou=float(np.mean([r["iou"] for r in rows[1:]])),
+                   parked_vs_hovering=hover)
+    (args.out/"parity.json").write_text(json.dumps(dict(summary=summary, rows=rows), indent=2))
+    print("SUMMARY", json.dumps(summary), flush=True)
+    assert all(r["state_ok"] for r in rows), "backend states diverged"
+    assert all(r["chrome_settled"] for r in rows), "Chrome did not settle"
+    assert all(r.get("chrome_changed", True) and r.get("sim_changed", True) for r in rows), \
+        "a wheel step did not change the 2D pane"
+    assert summary["min_scrolled_ssim"] >= base_ssim - 0.03, "scrolled-pane agreement dropped"
+    print("WHEEL-PARITY-PASS", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=("semantics", "parity"))
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    globals()[args.mode](args)
+
+
+if __name__ == "__main__":
+    main()
