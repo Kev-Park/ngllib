@@ -37,6 +37,7 @@ from .dataset import (
     ngl_state_from_viewer,
     normalize_start_url,
     state_to_url,
+    wheel_notches,
 )
 from .auth import cave_token_from_config, read_cave_token
 from .errors import BrowserError
@@ -287,6 +288,7 @@ class ChromeRenderer:
         self.storage_state = storage_state
         self.cave_secret = cave_secret
         self.config_path = config_path
+        self.wheel_notches = wheel_notches(config_path)
         self._middleauth_hosts = middleauth_hosts(self._base_state)
         self._storage_state: str | dict[str, Any] | None = None
 
@@ -439,6 +441,10 @@ class ChromeRenderer:
 
     def click(self, kind: str, x: float, y: float, modifiers: str) -> None:
         self._step_call(lambda: self._action_handler.execute_click(x, y, kind, modifiers))
+
+    def wheel(self, x: float, y: float, direction: int) -> None:
+        self._step_call(lambda: self._action_handler.execute_wheel(
+            x, y, direction, self.wheel_notches))
 
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         viewer_json, image = self._step_call(self._gather)

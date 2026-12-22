@@ -152,6 +152,29 @@ class MouseActionHandler:
 
         self.page.evaluate(f"() => {{\n{js_action_script}\n}}")
 
+    # Pixel delta of one notch (Chrome's default for a mouse wheel). NG reads
+    # only its sign, so the magnitude is not an action parameter.
+    WHEEL_NOTCH_PX = 100
+
+    def execute_wheel(self, x: float, y: float, direction: int, notches: int = 1):
+        """`notches` trusted wheel notches at (x, y), relative to
+        `.neuroglancer-layer-group-viewer` like execute_click. `direction` +1 =
+        wheel up (deltaY < 0), no modifier keys. Real Playwright input rather
+        than a synthetic event, so Neuroglancer sees the pointer state a user's
+        wheel would produce. The pointer is then parked off the data panels:
+        NG highlights the segment under a hovering pointer, which the
+        synthetic clicks never trigger and the simulator never draws."""
+        element_rect = self.page.locator('.neuroglancer-layer-group-viewer').bounding_box()
+        cx = max(0, min(x, element_rect['width'] - 1))
+        cy = max(0, min(y, element_rect['height'] - 1))
+        mouse = self.page.mouse
+        mouse.move(element_rect['x'] + cx, element_rect['y'] + cy)
+        try:
+            for _ in range(notches):
+                mouse.wheel(0, -self.WHEEL_NOTCH_PX if direction > 0 else self.WHEEL_NOTCH_PX)
+        finally:
+            mouse.move(0, 0)
+
     def add_visual_marker(self, clamped_x, clamped_y, element_rect):
         js_marker_script = f"""
             var markers = document.querySelectorAll('.selenium-pointer');

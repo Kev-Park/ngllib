@@ -56,6 +56,10 @@ class FakeRenderer:
         elif kind == "double_click":
             self.state = S.toggle_select(self.state, "7")
 
+    def wheel(self, x, y, direction):
+        self.calls.append(("wheel", x, y, direction))
+        self.state = S.wheel_scroll(self.state, "3d" if x >= 900 else "2d", direction)
+
     def observe(self):
         if self.fail_next_observe:
             from ngllib.errors import RendererError

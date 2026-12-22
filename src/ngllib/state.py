@@ -143,6 +143,68 @@ def apply_state_edit(state: dict[str, Any], action: dict[str, Any],
     return st
 
 
+# Slices per wheel notch: NG binds a plain `at:wheel` to z+1-via-wheel on
+# every data panel. (Its modifier variants -- shift x10, ctrl zoom, alt depth
+# range -- are key chords, deliberately not actions.)
+WHEEL_SLICES = 1
+
+
+def _snap_to_voxel(value: float, voxel_center_at_integer: bool) -> float:
+    """NG `clampAndRoundCoordinateToVoxelCenter` after the bounds clamp."""
+    return float(round(value)) if voxel_center_at_integer else math.floor(value) + 0.5
+
+
+def wheel_axis(pane: Literal["2d", "3d"], state: dict[str, Any]) -> np.ndarray:
+    """The panel's view axis in voxels, as NG's `translateVoxelsRelative`
+    computes it: gl-matrix `vec3.transformQuat([0, 0, 1], q)` on a float32
+    quaternion, stored to a float32 vector. The 2D pane is the xy section
+    (identity orientation); the 3D pane uses projectionOrientation. Exact zeros
+    matter: NG moves -- and so snaps -- only the components that are nonzero."""
+    if pane == "2d":
+        return np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    qx, qy, qz, qw = (float(v) for v in np.asarray(
+        state.get("projectionOrientation", IDENTITY_QUAT), dtype=np.float32))
+    # transformQuat with a = (0, 0, 1): uv = q.xyz x a, uuv = q.xyz x uv.
+    uvx, uvy = qy, -qx
+    uuvx, uuvy, uuvz = -qz * uvy, qz * uvx, qx * uvy - qy * uvx
+    return np.array([2 * qw * uvx + 2 * uuvx, 2 * qw * uvy + 2 * uuvy, 1 + 2 * uuvz],
+                    dtype=np.float32)
+
+
+def wheel_scroll(state: dict[str, Any], pane: Literal["2d", "3d"], direction: int,
+                 *, bounds: tuple[Iterable[float], Iterable[float]] | None = None,
+                 voxel_center_at_integer: bool = False) -> dict[str, Any]:
+    """One plain wheel notch over a data panel (NG `z+1-via-wheel`,
+    rendered_data_panel.ts).
+
+    NG reads only the SIGN of the wheel delta: `direction` +1 is wheel up
+    (deltaY < 0), which moves +1 slice along the panel's view axis; -1 is wheel
+    down. Each nonzero component of the move is then
+    clamped to the coordinate-space bounds (`[lower, upper - 1]`, `bounds` as
+    (lower, upper) per dimension, None = unbounded) and snapped to a voxel
+    centre; components that did not move keep their exact value.
+    """
+    if direction not in (1, -1):
+        raise ValueError(f"direction must be +1 or -1; got {direction!r}")
+    amount = WHEEL_SLICES * direction
+    step = wheel_axis(pane, state) * np.float32(amount)
+    st = copy.deepcopy(state)
+    pos = [float(v) for v in st["position"]]
+    lower, upper = (list(bounds[0]), list(bounds[1])) if bounds is not None else (None, None)
+    for i, d in enumerate(step):
+        if d == 0:
+            continue
+        v = pos[i] + float(d)
+        if upper is not None and math.isfinite(upper[i]):
+            v = min(v, float(upper[i]) - 1)
+        if lower is not None and math.isfinite(lower[i]):
+            v = max(v, float(lower[i]))
+        # NG's position is a Float32Array.
+        pos[i] = float(np.float32(_snap_to_voxel(v, voxel_center_at_integer)))
+    st["position"] = pos
+    return st
+
+
 def move_to(state: dict[str, Any], position: Iterable[float]) -> dict[str, Any]:
     """NG `move-to-mouse-position` (right-click on a rendered data panel)."""
     st = copy.deepcopy(state)
@@ -181,3 +243,5 @@ def modifiers_to_str(modifiers: Iterable[Any]) -> str:
 
 
 CLICK_KINDS = {0: "left_click", 1: "right_click", 2: "double_click"}
+# action_type -> wheel direction (+1 = wheel up, deltaY < 0).
+WHEEL_KINDS = {4: 1, 5: -1}

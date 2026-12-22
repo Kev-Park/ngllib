@@ -8,7 +8,7 @@ lives inside Neuroglancer. Two backends can therefore differ in what they draw
 and in nothing else.
 
 State flows one way per call: the environment hands a renderer a state
-(`reset_to`, `set_state`) or an input event (`click`), and reads the
+(`reset_to`, `set_state`) or an input event (`click`, `wheel`), and reads the
 authoritative state back with `observe`. For the simulator the state it reads
 back is the one it wrote; for Chrome it is whatever Neuroglancer did with it,
 which is what makes Chrome normative.
@@ -139,6 +139,12 @@ class Renderer(Protocol):
         """Deliver Neuroglancer's `kind` in {left_click, right_click,
         double_click} at CSS pixel (x, y) with modifier keys (\"Shift, Ctrl\"
         form), and apply what Neuroglancer does in response."""
+
+    def wheel(self, x: float, y: float, direction: int) -> None:
+        """A wheel_up / wheel_down action at CSS pixel (x, y): `wheel_notches`
+        plain notches (config.json, default 1; one slice each), no modifier
+        keys. `direction` +1 = wheel up (deltaY < 0), -1 = down. See
+        `state.wheel_scroll`."""
 
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         """(authoritative NglState, captured frame of shape layout.frame_shape)."""

@@ -111,7 +111,20 @@ def test_click_dispatch_reaches_the_renderer_with_ng_kind_names(fake_renderer):
     assert obs["position"][:2].tolist() == [950.0, 400.0]
     assert env._state["segments"] == ["42", "7"]
     with pytest.raises(ValueError):
-        env.step(_click(4, 0, 0))
+        env.step(_click(6, 0, 0))
+
+
+def test_wheel_up_and_down_are_their_own_action_types(fake_renderer):
+    r = fake_renderer()
+    env = Environment(backend=r)
+    env.reset()
+    assert env.action_space["action_type"].n == 6 and "wheel" not in env.action_space.spaces
+    obs, *_ = env.step(_click(4, 100.0, 400.0))
+    assert r.calls[-1] == ("wheel", 100.0, 400.0, 1)
+    assert obs["position"].tolist() == [0.0, 0.0, 1.5]       # +1 slice, snapped to the voxel centre
+    obs, *_ = env.step(_click(5, 100.0, 400.0, mods=(1, 1, 1)))   # modifiers are not read
+    assert r.calls[-1] == ("wheel", 100.0, 400.0, -1)
+    assert obs["position"].tolist() == [0.0, 0.0, 0.5]
 
 
 def test_hooks_receive_task_info_and_prev_obs(fake_renderer, provider):
