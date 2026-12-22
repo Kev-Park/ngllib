@@ -141,8 +141,9 @@ class Renderer(Protocol):
         form), and apply what Neuroglancer does in response."""
 
     def wheel(self, x: float, y: float, direction: int) -> None:
-        """One plain mouse-wheel notch at CSS pixel (x, y), no modifier keys:
-        `direction` +1 = wheel up (deltaY < 0), -1 = down. See
+        """A wheel_up / wheel_down action at CSS pixel (x, y): `wheel_notches`
+        plain notches (config.json, default 1; one slice each), no modifier
+        keys. `direction` +1 = wheel up (deltaY < 0), -1 = down. See
         `state.wheel_scroll`."""
 
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:

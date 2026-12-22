@@ -1,6 +1,7 @@
 """Deployment identity: the start URL, and the dataset it declares.
 
-`config.json` holds the start URL and credentials only. Everything the two
+`config.json` holds the start URL, credentials and one interaction setting
+(`wheel_notches`, see `wheel_notches`). Everything the two
 renderers need to agree on about the DATA -- which volumes, what a voxel
 measures -- is parsed out of that URL once, into `DatasetSpec`, and passed to
 both as an ordinary argument. The simulator used to hardcode the same three
@@ -38,6 +39,16 @@ def default_start_url(config_path: str | None = None) -> str:
     if not url:
         raise ProviderError("config has no 'default_ngl_start_url'")
     return url
+
+
+def wheel_notches(config_path: str | None = None) -> int:
+    """`wheel_notches`: plain wheel notches -- one slice each -- delivered per
+    wheel_up / wheel_down action (default 1, a single notch). Both renderers
+    read it, so a policy's scroll step is the same on either backend."""
+    n = load_config(config_path).get("wheel_notches", 1)
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ProviderError(f"config 'wheel_notches' must be a positive integer; got {n!r}")
+    return n
 
 
 def split_state_url(url: str) -> tuple[str, dict[str, Any]]:

@@ -3,5 +3,6 @@
     "viewer": null,
     "storage_state": null,
     "cave_token": "",
-    "cave_secret": ""
+    "cave_secret": "",
+    "wheel_notches": 1
 }

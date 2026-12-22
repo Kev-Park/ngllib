@@ -161,9 +161,17 @@ def parity(args):
     from ngllib.chrome import ChromeRenderer
     from ngllib.simulator import SimulatorRenderer
 
+    from ngllib.dataset import load_config
+
     pane2d.draw_crosshair = lambda rgb: None        # compare data, not crosshairs
-    chrome = Environment(backend=ChromeRenderer(**GEOMETRY, screenshot_format="png"))
-    sim = Environment(backend=SimulatorRenderer(**GEOMETRY, pane_mode="fresh"))
+    # Both backends read the scroll step from the same config.json.
+    config = args.out / "config.json"
+    config.write_text(json.dumps({**load_config(), "wheel_notches": args.notches}))
+    chrome = Environment(backend=ChromeRenderer(**GEOMETRY, screenshot_format="png",
+                                                config_path=str(config)))
+    sim = Environment(backend=SimulatorRenderer(**GEOMETRY, pane_mode="fresh",
+                                                config_path=str(config)))
+    assert chrome.renderer.wheel_notches == sim.renderer.wheel_notches == args.notches
 
     def act(x, y, up):
         return {"action_type": 4 if up else 5, "mouse_xy": np.asarray([x, y], np.float32),
@@ -195,7 +203,7 @@ def parity(args):
             c_state, c_frame, stable = chrome_settled(chrome.renderer)
             s_state, s_frame = sim.renderer.observe()
             ok, err = same_state(c_state, s_state)
-            row = dict(step=i, name=name, state_ok=ok, max_pos_err=err, chrome_settled=stable,
+            row = dict(step=i, name=name, notches=args.notches, state_ok=ok, max_pos_err=err, chrome_settled=stable,
                        z=(c_state["position"][2], s_state["position"][2]), **scores(c_frame, s_frame))
             if prev is not None and name.startswith("2d"):   # the slice really changed
                 row["chrome_changed"] = scores(prev[0], c_frame)["ssim"] < 0.999
@@ -216,7 +224,7 @@ def parity(args):
         Image.fromarray(np.concatenate([prev[0][:, :450], hover_frame[:, :450]], axis=1)).save(
             args.out/"hover_parked_vs_hovering.png")
         print("HOVER", json.dumps(hover), flush=True)
-        # Both backends clamp at the volume's top: three notches from 1.3
+        # Both backends clamp at the volume's top: three actions from 1.3
         # slices below the upper bound must land on the same last slice.
         p0 = start["position"]
         edge = {**start, "position": [p0[0], p0[1], ng["upper"][2] - 1.3]}
@@ -371,6 +379,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=("semantics", "parity", "viewers"))
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--notches", type=int, default=1,
+                    help="parity: config.json wheel_notches for both backends")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     globals()[args.mode](args)

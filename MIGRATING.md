@@ -208,8 +208,11 @@ camera axis in the 3D pane — then snaps the moved coordinates to voxel centres
 and clamps to the volume. Neuroglancer reads only the wheel's sign, so the
 action has no magnitude, and `modifiers` are not read: the modifier chords
 (Shift x10, Ctrl zoom, Alt depth range) are deliberately not actions. See
-`state.wheel_scroll`. Code that builds its own action dicts needs no change
-unless it emits `action_type` 4 or 5. The relevant parameter fields per type are documented in
+`state.wheel_scroll`. How far one action scrolls is set in `config.json`:
+`"wheel_notches": N` (default 1) delivers N plain notches — N slices, each
+clamped — per `wheel_up` / `wheel_down`, read by both renderers. Code that
+builds its own action dicts needs no change unless it emits `action_type` 4
+or 5. The relevant parameter fields per type are documented in
 `Environment._apply_actions`.
 
 If your existing code emits the 17-vec flat list, write a small `ActionWrapper`

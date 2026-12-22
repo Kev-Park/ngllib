@@ -53,6 +53,7 @@ from ..dataset import (
     load_config,
     ngl_state_from_viewer,
     split_state_url,
+    wheel_notches,
 )
 from ..errors import RendererError
 from ..events import EventLog
@@ -194,6 +195,7 @@ class SimulatorRenderer:
         # dataset is what the simulator reads; the URL's viewer state is the
         # default start state, exactly as for Chrome.
         self._config_path = config_path
+        self.wheel_notches = wheel_notches(config_path)
         self.cave_secret = cave_secret
         self._url_prefix, self._base_state = split_state_url(default_start_url(config_path))
         self.dataset = dataset or DatasetSpec.from_state(self._base_state)
@@ -449,14 +451,16 @@ class SimulatorRenderer:
                 st["position"][2]])
 
     def wheel(self, x: float, y: float, direction: int) -> None:
-        """NG `at:wheel` on a data panel: step the position one slice along
-        that panel's view axis (`state.wheel_scroll`). Same panel hit test as
-        `click`."""
+        """NG `at:wheel` on a data panel, `wheel_notches` times: each notch
+        steps the position one slice along that panel's view axis and clamps
+        (`state.wheel_scroll`), as NG handles each event. Same panel hit test
+        as `click`."""
         if y < PANEL_TOP_CLICK:
             return
         pane = "3d" if x >= CSS_PANE else "2d"
-        self._state = S.wheel_scroll(self._state, pane, direction,
-                                     bounds=coordinate_bounds(self.source))
+        bounds = coordinate_bounds(self.source)
+        for _ in range(self.wheel_notches):
+            self._state = S.wheel_scroll(self._state, pane, direction, bounds=bounds)
 
     def observe(self) -> tuple[dict[str, Any], np.ndarray]:
         first = self._block_next

@@ -156,8 +156,8 @@ class MouseActionHandler:
     # only its sign, so the magnitude is not an action parameter.
     WHEEL_NOTCH_PX = 100
 
-    def execute_wheel(self, x: float, y: float, direction: int):
-        """One trusted wheel notch at (x, y), relative to
+    def execute_wheel(self, x: float, y: float, direction: int, notches: int = 1):
+        """`notches` trusted wheel notches at (x, y), relative to
         `.neuroglancer-layer-group-viewer` like execute_click. `direction` +1 =
         wheel up (deltaY < 0), no modifier keys. Real Playwright input rather
         than a synthetic event, so Neuroglancer sees the pointer state a user's
@@ -170,7 +170,8 @@ class MouseActionHandler:
         mouse = self.page.mouse
         mouse.move(element_rect['x'] + cx, element_rect['y'] + cy)
         try:
-            mouse.wheel(0, -self.WHEEL_NOTCH_PX if direction > 0 else self.WHEEL_NOTCH_PX)
+            for _ in range(notches):
+                mouse.wheel(0, -self.WHEEL_NOTCH_PX if direction > 0 else self.WHEEL_NOTCH_PX)
         finally:
             mouse.move(0, 0)
 

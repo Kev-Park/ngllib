@@ -78,3 +78,43 @@ def test_multiple_layers_require_explicit_selection():
     assert DatasetSpec.from_state(chosen).seg_url == other["source"]
     assert len([layer for layer in chosen["layers"] if layer["type"] == "segmentation"]) == 1
     assert len(state["layers"]) > len(chosen["layers"])
+
+
+def _config_with(tmp_path, **over):
+    import json
+
+    from ngllib.dataset import load_config
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({**load_config(), **over}))
+    return str(path)
+
+
+def test_wheel_notches_defaults_to_one_and_is_validated(tmp_path):
+    from ngllib.dataset import wheel_notches
+
+    assert wheel_notches() == 1
+    assert wheel_notches(_config_with(tmp_path, wheel_notches=8)) == 8
+    for bad in (0, -2, 2.5, "4", True):
+        with pytest.raises(ProviderError, match="wheel_notches"):
+            wheel_notches(_config_with(tmp_path, wheel_notches=bad))
+
+
+def test_both_renderers_read_wheel_notches_and_the_simulator_applies_each(tmp_path, monkeypatch):
+    from ngllib import ChromeRenderer, SimulatorRenderer
+    from ngllib.simulator import renderer as sim_mod
+
+    cfg = _config_with(tmp_path, wheel_notches=4)
+    assert ChromeRenderer(config_path=cfg).wheel_notches == 4
+    sim = SimulatorRenderer(config_path=cfg, left_pane=True)
+    assert sim.wheel_notches == 4
+    monkeypatch.setattr(sim_mod, "coordinate_bounds", lambda source: ((0, 0, 0), (1e6, 1e6, 100)))
+    sim._state = {"position": [10.0, 20.0, 30.2], "crossSectionScale": 2.0, "projectionScale": 1e4,
+                  "projectionOrientation": [0.0, 0.0, 0.0, 1.0], "segments": []}
+    sim.wheel(450.0, 450.0, 1)
+    assert sim._state["position"] == [10.0, 20.0, 34.5]       # four one-slice notches
+    sim._state["position"] = [10.0, 20.0, 97.5]
+    sim.wheel(450.0, 450.0, 1)
+    assert sim._state["position"][2] == 99.5                  # clamped per notch, as NG does
+    sim.wheel(450.0, 10.0, -1)                                # toolbar: no-op
+    assert sim._state["position"][2] == 99.5
